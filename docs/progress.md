@@ -4275,3 +4275,25 @@
   в новую БД → `SELECT val` = `backup-ok`; подмена sha256 → restore отклонил;
   временные БД/файлы удалены.
 - Next task: PROD-012 — runbook развёртывания и внешняя приёмка.
+
+## Task Report: PROD-012 — 2026-12-20
+
+- Status: `done`
+- Summary: runbook развёртывания и внешней приёмки.
+  - `docs/production-runbook.md`: подготовка сервера (Docker/Compose, SSH по
+    ключу, ufw только 22/80/443, unattended-upgrades), раскладка `/opt/filmoteka`
+    и `/etc/filmoteka/secrets`, генерация hex-секретов и права файлов под UID
+    контейнеров (10001/70/999), `prod.env`, медиатека, первый запуск и проверка
+    curl (редирект, docs 404, health 401, заголовки), обновление с бэкапом и
+    `run --rm migrate`, backup/restore и RPO/RTO, инциденты (отзыв сессий,
+    смена секретов, компрометация сервера, поиск по request_id/audit), ритм
+    обслуживания, чек-лист внешней приёмки, список развилок (MFA, регистрация,
+    Argon2id, медиа-бэкап, worker, CSP, Caddy root/NET_BIND_SERVICE, digest).
+  - `README.md`: раздел Production со ссылками на план/runbook/скрипты;
+    актуализированы Known issues backup и описание SECRET_KEY.
+- Changed files (commit): `docs/production-runbook.md`, `README.md`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: вычитка команд против `docker-compose.prod.yml` и
+  `docs/backup-restore.md`; реальные секреты в документацию не включены.
+- Next task: PROD-015 — staging-развёртывание на `tablet-server` для живой
+  проверки, затем PROD-013 — финальная приёмка.

@@ -2549,7 +2549,14 @@
 
   **Verify:** unit/интеграционные тесты логов; curl health.
 
-- [ ] **PROD-012** Runbook развёртывания и внешняя приёмка.
+- [x] **PROD-012** Runbook развёртывания и внешняя приёмка.
+
+  **Сделано (2026-12-20):** `docs/production-runbook.md` (подготовка сервера,
+  firewall IPv4/IPv6, SSH только по ключу, секреты и права UID для
+  контейнеров, prod.env, медиатека, первый запуск и bootstrap-админ, проверки
+  curl, обновление с бэкапом, backup/restore, инциденты/отзыв сессий, ритм
+  обслуживания, внешняя приёмка, развилки); README — раздел Production и
+  актуализированы заметки о backup/SECRET_KEY. См. docs/progress.md.
 
   **Scope:** `docs/production-runbook.md`: подготовка сервера (Docker, firewall
   IPv4/IPv6, SSH по ключу/overlay), DNS/TLS, секреты и права файлов, первый запуск

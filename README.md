@@ -33,7 +33,23 @@ docker compose up --build
 После запуска:
 - **Frontend:** http://localhost (Caddy, порт 80)
 - **API:** http://localhost:8000 (прямой доступ)
-- **Admin:** логин `mrsalt3000` / `dev` (если включён seed)
+- **Admin:** логин `mrsalt3000` / `dev` (только dev; в production dev-сид отключён)
+
+## Production (внешний сервер)
+
+Production-стек описан в `docker-compose.prod.yml`: наружу публикует только
+Caddy (80/443, автоматический HTTPS), API/PostgreSQL/Redis живут во внутренних
+сетях, секреты монтируются файлами, контейнеры non-root/read-only с лимитами.
+В production обязательны `ENVIRONMENT=production`, `ALLOWED_HOSTS`,
+`SECRET_KEY` из файла, надёжные пароли БД/Redis; серверные сессии хранятся в
+БД, cookie HttpOnly + CSRF, вход сохраняется между визитами; публичная
+регистрация закрыта, первый админ создаётся из `BOOTSTRAP_ADMIN_*`.
+
+- План и матрица разрывов: `docs/production-readiness-plan.md`
+- Развёртывание, обновления, инциденты и внешняя приёмка:
+  `docs/production-runbook.md`
+- Backup/restore: `scripts/prod-backup.sh`, `scripts/prod-restore.sh`,
+  `docs/backup-restore.md`
 
 ## Configuration
 
@@ -43,7 +59,7 @@ docker compose up --build
 |---|---|---|
 | `DATABASE_URL` | да | PostgreSQL connection string |
 | `REDIS_URL` | да | Redis connection string |
-| `SECRET_KEY` | да | Секретный ключ для JWT (минимум 32 символа) |
+| `SECRET_KEY` | да | Секретный ключ приложения (минимум 32 символа; в production — из `_FILE`) |
 | `LIBRARY_ROOT` | да | Путь к папке с медиафайлами |
 | `OMDB_API_KEY` | нет | API-ключ OMDB для постеров (http://omdbapi.com) |
 | `BACKUP_DIR` | нет | Директория для backup-файлов (по умолч. `/backups`) |
@@ -305,9 +321,9 @@ bash scripts/run-coverage.sh
 
 ## Known issues
 
-- **Backup** требует `pg_dump` — не установлен в Docker-образе.
-  Решение: добавить `postgresql-client` в Dockerfile, либо запускать
-  `pg_dump` с хост-машины.
+- **Backup:** для production используйте `scripts/prod-backup.sh` /
+  `scripts/prod-restore.sh` (pg_dump через контейнер `db`, checksum, ротация,
+  off-host hook); admin API backup остаётся для dev/ad-hoc.
 - **Постеры** не обогащаются автоматически при re-scan — после первого
   импорта нужно запустить "Fill missing posters" из admin UI.
 - **Поиск** — использует PostgreSQL full-text search с русским словарём.
