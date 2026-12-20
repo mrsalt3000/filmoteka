@@ -185,6 +185,7 @@ def _bridge_to_catalog(
 
     # --- Generate alias for poster search (best-effort, before OMDB) ---
     deepseek_title: str | None = None
+    search_title: str | None = None
     content_type: str | None = None
     if settings.deepseek_api_key:
         file_stem = Path(candidate.file_path).stem
@@ -192,6 +193,7 @@ def _bridge_to_catalog(
             search_info = deepseek_extract_search_info(file_stem, settings.deepseek_api_key)
             if search_info:
                 deepseek_title = search_info["title"]
+                search_title = search_info.get("original_title")
                 content_type = search_info["type"]
         except Exception:
             _logger.exception("DeepSeek search info failed for %s", file_stem)
@@ -201,16 +203,26 @@ def _bridge_to_catalog(
     if content_type is None:
         content_type = detect_search_type(clean_title_str, series_id=film.series_id)
 
-    poster_search_title = clean_title_str
+    # OMDB (IMDb) only searches by English/original titles, so try the
+    # original title first and fall back to the localized/extracted title.
+    poster_titles: list[str] = []
+    if search_title:
+        poster_titles.append(search_title)
+    if clean_title_str and clean_title_str not in poster_titles:
+        poster_titles.append(clean_title_str)
 
     # --- Poster enrichment via OMDB v2 (type-aware, best-effort) ---
     poster_found = False
     if film.poster_url is None and settings.omdb_api_key:
-        cleaned = CleanedTitle(poster_search_title, parsed.year)
-        result = omdb_search_poster_v2(cleaned, settings.omdb_api_key, type_=content_type)
-        if result is not None:
-            film.poster_url, film.poster_source = result
-            poster_found = True
+        for poster_title in poster_titles:
+            cleaned = CleanedTitle(poster_title, parsed.year)
+            result = omdb_search_poster_v2(
+                cleaned, settings.omdb_api_key, type_=content_type,
+            )
+            if result is not None:
+                film.poster_url, film.poster_source = result
+                poster_found = True
+                break
 
     # --- Metadata quality: upgrade if OMDB found a poster ---
     if settings.omdb_api_key:
@@ -279,6 +291,7 @@ def _bridge_to_catalog(
         file_size=candidate.size,
         content_hash=content_hash_val,
         media_alias=deepseek_title,
+        search_title=search_title,
         duration_secs=candidate.duration_secs,
         width=candidate.width,
         height=candidate.height,

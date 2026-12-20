@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -526,6 +526,130 @@ class TestAdminPosters:
         assert a is not None and b is not None
         assert a.poster_url == "http://new/poster.jpg"
         assert b.poster_url == "http://new/poster.jpg"
+
+
+class TestAdminPosterSearchTitle:
+    """Poster search uses the saved English ``search_title`` first."""
+
+    def _create_film_with_media(
+        self,
+        db_session: Session,
+        *,
+        media_alias: str | None,
+        search_title: str | None = None,
+        file_path: str = "/media/library/1997/Брат.1997.mkv",
+    ) -> Film:
+        film = Film(title="Брат", year=1997)
+        db_session.add(film)
+        db_session.flush()
+        edition = MovieEdition(film_id=film.id)
+        db_session.add(edition)
+        db_session.flush()
+        db_session.add(MediaFile(
+            edition_id=edition.id,
+            file_path=file_path,
+            media_alias=media_alias,
+            search_title=search_title,
+        ))
+        db_session.commit()
+        db_session.refresh(film)
+        return film
+
+    def test_poster_search_info_prefers_search_title(
+        self, db_session: Session
+    ) -> None:
+        from filmoteka.api.admin import _poster_search_info
+
+        film = self._create_film_with_media(
+            db_session, media_alias="Брат (1997)", search_title="Brother",
+        )
+        title, type_, year = _poster_search_info(film, db_session)
+        assert title == "Brother"
+        assert type_ == "movie"
+        assert year == 1997
+
+    def test_poster_search_info_falls_back_to_media_alias(
+        self, db_session: Session
+    ) -> None:
+        from filmoteka.api.admin import _poster_search_info
+
+        film = self._create_film_with_media(
+            db_session, media_alias="Брат (1997)",
+        )
+        title, _, _ = _poster_search_info(film, db_session)
+        assert title == "Брат (1997)"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    @patch("filmoteka.api.admin.omdb_search_poster_v2")
+    def test_fill_missing_uses_saved_search_title(
+        self,
+        mock_search: MagicMock,
+        db_session: Session,
+    ) -> None:
+        """Russian media_alias + English search_title → OMDB queried in English."""
+        from filmoteka.api.admin import _run_fill_missing
+
+        film = self._create_film_with_media(
+            db_session, media_alias="Брат (1997)", search_title="Brother",
+        )
+        mock_search.return_value = ("http://new/brother.jpg", "omdb")
+
+        result = _run_fill_missing(db=db_session)
+
+        assert result is not None
+        assert result["updated"] == 1
+        mock_search.assert_called_once()
+        assert mock_search.call_args.args[0].title == "Brother"
+        db_session.refresh(film)
+        assert film.poster_url == "http://new/brother.jpg"
+        assert film.poster_source == "omdb"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    @patch("filmoteka.api.admin.omdb_search_poster_v2")
+    def test_fill_missing_uses_media_alias_without_search_title(
+        self,
+        mock_search: MagicMock,
+        db_session: Session,
+    ) -> None:
+        """No search_title → old fallback (media_alias) is used."""
+        from filmoteka.api.admin import _run_fill_missing
+
+        self._create_film_with_media(
+            db_session, media_alias="Брат (1997)",
+        )
+        mock_search.return_value = ("http://new/brat.jpg", "omdb")
+
+        result = _run_fill_missing(db=db_session)
+
+        assert result is not None
+        assert result["updated"] == 1
+        mock_search.assert_called_once()
+        assert mock_search.call_args.args[0].title == "Брат (1997)"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    @patch("filmoteka.api.admin.omdb_search_poster_v2")
+    def test_fill_missing_falls_back_to_alias_when_english_fails(
+        self,
+        mock_search: MagicMock,
+        db_session: Session,
+    ) -> None:
+        """OMDB miss on search_title → retry with Russian media_alias."""
+        from filmoteka.api.admin import _run_fill_missing
+
+        self._create_film_with_media(
+            db_session, media_alias="Брат (1997)", search_title="Brother",
+        )
+        mock_search.side_effect = [
+            None,
+            ("http://new/brat.jpg", "omdb"),
+        ]
+
+        result = _run_fill_missing(db=db_session)
+
+        assert result is not None
+        assert result["updated"] == 1
+        titles = [c.args[0].title for c in mock_search.call_args_list]
+        assert titles == ["Brother", "Брат (1997)"]
 
 
 class TestAdminFilmEdit:

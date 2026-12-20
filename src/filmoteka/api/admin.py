@@ -875,29 +875,69 @@ def poster_fill_missing(
     return {"job_id": job.id, "status": "pending", "type": "poster_fill_missing"}
 
 
+def _poster_search_candidates(film: Film, db: Session) -> list[str]:
+    """Return ordered OMDB search titles for *film*.
+
+    Priority:
+    1. ``search_title`` — English/original title saved during import
+       (OMDB is an IMDb-backed database and only finds English/original titles)
+    2. ``media_alias`` from the first MediaFile that has one
+    3. ``film.title`` cleaned via :func:`clean_title_for_omdb`
+    """
+    candidates: list[str] = []
+    for ed in film.editions:
+        for mf in ed.media_files:
+            if mf.search_title and mf.search_title not in candidates:
+                candidates.append(mf.search_title)
+    for ed in film.editions:
+        for mf in ed.media_files:
+            if mf.media_alias and mf.media_alias not in candidates:
+                candidates.append(mf.media_alias)
+    cleaned = clean_title_for_omdb(film.title)
+    if cleaned.title and cleaned.title not in candidates:
+        candidates.append(cleaned.title)
+    return candidates
+
+
 def _poster_search_info(film: Film, db: Session) -> tuple[str, str | None, int | None]:
     """Return the best title, OMDB type, and year for poster search.
 
     Priority:
-    1. ``media_alias`` from the first MediaFile that has one
+    1. ``search_title`` — English/original title saved during import
+    2. ``media_alias`` from the first MediaFile that has one
        (already cleaned by DeepSeek during import)
-    2. ``film.title`` cleaned via :func:`clean_title_for_omdb`
+    3. ``film.title`` cleaned via :func:`clean_title_for_omdb`
        (fallback for films imported without DeepSeek)
 
     Returns ``(title, type_, year)`` where ``type_`` is ``"movie"``,
     ``"series"``, or ``None``.
     """
-    for ed in film.editions:
-        for mf in ed.media_files:
-            if mf.media_alias:
-                title = mf.media_alias
-                type_ = detect_search_type(title, series_id=film.series_id)
-                return title, type_, film.year
-
-    # Fallback: clean the raw film title
+    candidates = _poster_search_candidates(film, db)
     cleaned = clean_title_for_omdb(film.title)
-    type_ = detect_search_type(cleaned.title, series_id=film.series_id)
-    return cleaned.title, type_, cleaned.year or film.year
+    title = candidates[0] if candidates else cleaned.title
+    type_ = detect_search_type(title, series_id=film.series_id)
+    return title, type_, cleaned.year or film.year
+
+
+def _lookup_poster_v2(
+    film: Film, db: Session, api_key: str,
+) -> tuple[str, str] | None:
+    """Search OMDB v2 for *film*, trying candidate titles in priority order.
+
+    The English/original ``search_title`` is tried first; on failure the
+    localized ``media_alias`` and cleaned ``film.title`` are tried as
+    fallbacks.
+    """
+    search_title, search_type, search_year = _poster_search_info(film, db)
+    candidates = _poster_search_candidates(film, db)
+    if search_title and search_title not in candidates:
+        candidates.insert(0, search_title)
+    for candidate_title in candidates:
+        cleaned = CleanedTitle(candidate_title, search_year)
+        result = omdb_search_poster_v2(cleaned, api_key, type_=search_type)
+        if result is not None:
+            return result
+    return None
 
 
 def _build_poster_progress_entries(
@@ -955,9 +995,7 @@ def _run_fill_missing(db: Session | None = None) -> dict | None:
                 progress[idx].status = "processing"
 
             try:
-                search_title, search_type, search_year = _poster_search_info(film, db)
-                cleaned = CleanedTitle(search_title, search_year)
-                result = omdb_search_poster_v2(cleaned, api_key, type_=search_type)
+                result = _lookup_poster_v2(film, db, api_key)
                 if result is not None:
                     film.poster_url, film.poster_source = result
                     updated += 1
@@ -1041,9 +1079,7 @@ def _run_refresh_all(db: Session | None = None) -> dict | None:
                 progress[idx].status = "processing"
 
             try:
-                search_title, search_type, search_year = _poster_search_info(film, db)
-                cleaned = CleanedTitle(search_title, search_year)
-                result = omdb_search_poster_v2(cleaned, api_key, type_=search_type)
+                result = _lookup_poster_v2(film, db, api_key)
                 if result is not None:
                     film.poster_url, film.poster_source = result
                     updated += 1

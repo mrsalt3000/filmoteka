@@ -252,25 +252,32 @@ def deepseek_generate_alias(file_stem: str, api_key: str) -> str | None:
 
 _SEARCH_INFO_SYSTEM_PROMPT = (
     "You are a film filename parser. Given a media filename (without extension), "
-    "extract the title, year, and content type. "
+    "extract the title, original English/IMDb title, year, and content type. "
     "Return ONLY a JSON object with these fields, no markdown, no explanation:\n"
     "{\n"
-    '  "title": "extracted movie or show title",\n'
+    '  "title": "extracted movie or show title (may be localized)",\n'
+    '  "original_title": "English or original IMDb title for OMDB search, or null if unknown",\n'
     '  "year": <4-digit year or null if unknown>,\n'
     '  "type": "movie" or "series" or "episode" or null\n'
     "}\n\n"
     "Guidelines:\n"
+    '- "title": keep the localized title as written in the filename\n'
+    '- "original_title": the title as listed on IMDb/OMDB in English (or the '
+    "original language of the film); e.g. «Брат» → \"Brother\", "
+    "«Ирония судьбы, или С лёгким паром!» → \"The Irony of Fate\", "
+    "«Титаник» → \"Titanic\". Use null if you cannot determine it.\n"
     '- "movie": feature films, documentaries, standalone content\n'
     '- "series": TV series, mini-series, TV shows (any multi-episode format)\n'
     '- "episode": individual episode of a series (has SxxExx pattern)\n'
     "- null: unable to determine\n\n"
     "Examples:\n"
-    '- "The.Matrix.1999.1080p.BluRay.x264" → {"title": "The Matrix", "year": 1999, "type": "movie"}\n'  # noqa: E501
-    '- "Gravity.Falls.S01E01.IVI.SOFCI" → {"title": "Gravity Falls", "year": 2012, "type": "series"}\n'  # noqa: E501
-    '- "The.Mandalorian.S02E03.Chapter.11.2160p" → {"title": "The Mandalorian", "year": 2020, "type": "series"}\n'  # noqa: E501
-    '- "Inception.2010.1080p" → {"title": "Inception", "year": 2010, "type": "movie"}\n'
-    '- "My.Family.Vacation.2021.HDRip" → {"title": "My Family Vacation", "year": 2021, "type": "movie"}\n'  # noqa: E501
-    '- "UFC.300.Main.Card.PPV.1080p" → {"title": "UFC 300", "year": 2024, "type": "movie"}\n'
+    '- "The.Matrix.1999.1080p.BluRay.x264" → {"title": "The Matrix", "original_title": "The Matrix", "year": 1999, "type": "movie"}\n'  # noqa: E501
+    '- "Брат.1997.WEB-DLRip" → {"title": "Брат", "original_title": "Brother", "year": 1997, "type": "movie"}\n'  # noqa: E501
+    '- "Gravity.Falls.S01E01.IVI.SOFCI" → {"title": "Gravity Falls", "original_title": "Gravity Falls", "year": 2012, "type": "series"}\n'  # noqa: E501
+    '- "The.Mandalorian.S02E03.Chapter.11.2160p" → {"title": "The Mandalorian", "original_title": "The Mandalorian", "year": 2020, "type": "series"}\n'  # noqa: E501
+    '- "Inception.2010.1080p" → {"title": "Inception", "original_title": "Inception", "year": 2010, "type": "movie"}\n'  # noqa: E501
+    '- "My.Family.Vacation.2021.HDRip" → {"title": "My Family Vacation", "original_title": "My Family Vacation", "year": 2021, "type": "movie"}\n'  # noqa: E501
+    '- "UFC.300.Main.Card.PPV.1080p" → {"title": "UFC 300", "original_title": "UFC 300", "year": 2024, "type": "movie"}\n'  # noqa: E501
 )
 
 
@@ -281,12 +288,15 @@ def deepseek_extract_search_info(
     """Extract structured search info from a media filename via DeepSeek.
 
     Returns a dict with keys:
-    - ``title`` (str) — cleaned title suitable for OMDB search
+    - ``title`` (str) — localized title (used as UI alias)
+    - ``original_title`` (str | None) — English/original IMDb title for OMDB
+      search, or ``None`` when unknown
     - ``year`` (int | None) — extracted year
     - ``type`` (str | None) — ``"movie"``, ``"series"``, or ``None``
 
     Falls back to :func:`clean_title_for_omdb` when DeepSeek is unavailable
-    or returns an invalid response (``type`` will be ``None`` on fallback).
+    or returns an invalid response (``type`` and ``original_title`` will be
+    ``None`` on fallback).
     """
     payload = {
         "model": "deepseek-chat",
@@ -295,7 +305,7 @@ def deepseek_extract_search_info(
             {"role": "user", "content": file_stem},
         ],
         "temperature": 0.1,
-        "max_tokens": 150,
+        "max_tokens": 200,
     }
 
     try:
@@ -366,8 +376,16 @@ def deepseek_extract_search_info(
     if isinstance(raw_type, str) and raw_type.lower() in ("movie", "series", "episode"):
         content_type = raw_type.lower()
 
+    raw_original: Any = data.get("original_title")
+    original_title: str | None = None
+    if isinstance(raw_original, str):
+        stripped_original = raw_original.strip()
+        if stripped_original and stripped_original.lower() not in ("null", "none"):
+            original_title = stripped_original
+
     result: dict[str, Any] = {
         "title": title,
+        "original_title": original_title,
         "year": year,
         "type": content_type,
     }
@@ -382,6 +400,7 @@ def _fallback_search_info(file_stem: str) -> dict[str, Any]:
     cleaned = clean_title_for_omdb(file_stem)
     result: dict[str, Any] = {
         "title": cleaned.title,
+        "original_title": None,
         "year": cleaned.year,
         "type": None,
     }

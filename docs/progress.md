@@ -3638,3 +3638,36 @@
   - Миграция `6f7a8b9c0d1e`: `postgres_using='gin'` вместо `postgresql_using='gin'` — индекс `ix_films_fts_vector` создан как btree, а не GIN (предсуществующий дефект, отдельная задача)
 - Next task:
   - POSTER-005 — Поиск постеров в OMDB по английскому/оригинальному названию
+
+## Task Report: POSTER-005 — 2026-12-20
+
+- Status: `done`
+- Summary: Поиск постеров в OMDB теперь использует английское/оригинальное название — OMDB (база IMDb) не находит русские названия.
+  - `deepseek_provider.py`: `deepseek_extract_search_info()` возвращает `original_title` (английское/IMDb-название для OMDB; пусто/null/не-строка → `None`); `title` остаётся для алиаса; фолбэк при недоступности DeepSeek — `clean_title_for_omdb` с `original_title=None`.
+  - `MediaFile.search_title` (`String(512)`, nullable) + миграция `7a8b9c0d1e2f` (после `6f7a8b9c0d1e`); заполняется в `pipeline::_bridge_to_catalog`.
+  - Pipeline ищет постер сначала по `original_title`, при неуспехе — по исходному title (кандидаты без дублей, `omdb_search_poster_v2` не менялся).
+  - Admin: `_poster_search_candidates()` / `_lookup_poster_v2()`; приоритет `search_title` → `media_alias` → cleaned `film.title`; последовательный фолбэк в fill-missing и refresh-all; `_poster_search_info()` больше не ставит русский `media_alias` выше английского названия.
+  - `MediaFileOut` не расширялся (поле внутреннее).
+- Changed files:
+  - `src/filmoteka/infrastructure/deepseek_provider.py`
+  - `src/filmoteka/domain/catalog/models.py`
+  - `migrations/versions/7a8b9c0d1e2f_add_search_title_to_media_files.py` (новый)
+  - `src/filmoteka/domain/importing/pipeline.py`
+  - `src/filmoteka/api/admin.py`
+  - `tests/unit/test_deepseek_provider.py` (+5 unit)
+  - `tests/integration/test_importing.py` (+3 integration pipeline)
+  - `tests/integration/test_admin.py` (+5 integration admin)
+  - `agent-tasklist.md` (POSTER-005 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit/test_deepseek_provider.py tests/unit/test_metadata_providers.py tests/integration/test_importing.py tests/integration/test_admin.py -q`: 186 passed, 2 failed (pre-existing `TestPipelineBridge` из-за реального OMDB_API_KEY из `.env`; с пустыми ключами 2 passed)
+  - `pytest tests/unit -q`: 205 passed, 3 errors (pre-existing `test_health`, немигрированная `filmoteka_test`)
+  - ruff по изменённым файлам: clean (полный прогон 14 pre-existing вне изменённых файлов)
+  - mypy: 57 pre-existing ошибок, новых в добавленном коде нет
+  - alembic: `7a8b9c0d1e2f (head)`; upgrade/downgrade/upgrade проверены на временной БД; dev-БД цела (users=1, films=0)
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты:
+  - `deepseek_generate_alias` не заполняет `search_title`; у фильмов, импортированных до изменения, `search_title` NULL — для них admin poster jobs работают по старому фолбэку (backfill не делался, в dev-БД 0 фильмов)
+  - Pre-existing падения тестов (OMDB ключ в `.env`, `filmoteka_test`, downgrade старой миграции 48634499438a)
+- Next task:
+  - POSTER-006 — Локальный кэш постеров на сервере (отдача со своего API)

@@ -192,6 +192,7 @@ class MediaFile(Base):
         String(1024), nullable=False, unique=True
     )
     media_alias: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    search_title: Mapped[str | None] = mapped_column(String(512), nullable=True)
     alias_processed: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("FALSE"), nullable=False
     )

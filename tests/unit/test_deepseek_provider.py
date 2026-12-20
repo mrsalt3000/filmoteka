@@ -147,6 +147,61 @@ class TestDeepseekExtractSearchInfo:
         assert result is not None
         assert result["type"] == "movie"
 
+    def test_original_title_extracted(self) -> None:
+        """Russian title plus English original_title for OMDB."""
+        body = _build_deepseek_body(
+            '{"title": "Брат", "original_title": "Brother",'
+            ' "year": 1997, "type": "movie"}',
+        )
+        with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+            result = deepseek_extract_search_info(
+                "Брат.1997.WEB-DLRip-AVC_[New-team]_by_AVP_Studio", API_KEY,
+            )
+
+        assert result is not None
+        assert result["title"] == "Брат"
+        assert result["original_title"] == "Brother"
+        assert result["year"] == 1997
+
+    def test_missing_original_title_is_none(self) -> None:
+        """Response without original_title → original_title is None."""
+        body = _build_deepseek_body(
+            '{"title": "Брат", "year": 1997, "type": "movie"}',
+        )
+        with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+            result = deepseek_extract_search_info("Брат.1997.WEB-DLRip", API_KEY)
+
+        assert result is not None
+        assert result["title"] == "Брат"
+        assert result["original_title"] is None
+
+    def test_null_original_title_is_none(self) -> None:
+        """Explicit null original_title → None."""
+        body = _build_deepseek_body(
+            '{"title": "Брат", "original_title": null,'
+            ' "year": 1997, "type": "movie"}',
+        )
+        with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+            result = deepseek_extract_search_info("Брат.1997.WEB-DLRip", API_KEY)
+
+        assert result is not None
+        assert result["original_title"] is None
+
+    def test_blank_or_non_string_original_title_is_none(self) -> None:
+        """Whitespace / non-string original_title → None."""
+        bodies = (
+            '{"title": "Брат", "original_title": "   ", "year": 1997}',
+            '{"title": "Брат", "original_title": 123, "year": 1997}',
+        )
+        for content in bodies:
+            body = _build_deepseek_body(content)
+            with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+                result = deepseek_extract_search_info(
+                    "Брат.1997.WEB-DLRip", API_KEY,
+                )
+            assert result is not None
+            assert result["original_title"] is None
+
 
 # ---------------------------------------------------------------------------
 # deepseek_extract_search_info — error recovery / fallback
@@ -225,6 +280,16 @@ class TestDeepseekExtractSearchInfoFallback:
         assert result["title"] == "Брат"
         assert result["year"] == 1997
         assert result["type"] is None
+        assert result["original_title"] is None
+
+    def test_network_error_original_title_is_none(self) -> None:
+        """Network error fallback has no original_title (falls back to title)."""
+        with patch(PATCH_TARGET, side_effect=Exception("Connection refused")):
+            result = deepseek_extract_search_info("Брат.1997.WEB-DLRip", API_KEY)
+
+        assert result is not None
+        assert result["title"] == "Брат"
+        assert result["original_title"] is None
 
 
 # ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy.orm import Session
@@ -605,6 +605,119 @@ class TestPipelineBridge:
         assert film.metadata_enriched_at is None
         assert film.needs_review is True
         assert film.poster_url is None
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_bridge_searches_omdb_with_original_title(
+        self,
+        db_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """Russian filename + DeepSeek original_title → OMDB queried in English."""
+        from filmoteka.domain.catalog.models import Film, MediaFile
+        from filmoteka.domain.importing.pipeline import run_import
+
+        search_info = {
+            "title": "Брат",
+            "original_title": "Brother",
+            "year": 1997,
+            "type": "movie",
+        }
+        with patch(
+            "filmoteka.domain.importing.pipeline.deepseek_extract_search_info",
+            return_value=search_info,
+        ), patch(
+            "filmoteka.domain.importing.pipeline.omdb_search_poster_v2",
+            return_value=("http://img/brother.jpg", "omdb"),
+        ) as mock_poster:
+            root = tmp_path
+            video = root / "Брат.1997.WEB-DLRip-AVC_[New-team]_by_AVP_Studio.mkv"
+            _make_test_video(video)
+            config = _make_config(root)
+            run_import(config, db_session)
+
+        mock_poster.assert_called_once()
+        assert mock_poster.call_args.args[0].title == "Brother"
+        assert mock_poster.call_args.args[0].year == 1997
+
+        film = db_session.query(Film).one()
+        assert film.poster_url == "http://img/brother.jpg"
+        assert film.poster_source == "omdb"
+        media = db_session.query(MediaFile).one()
+        assert media.search_title == "Brother"
+        assert media.media_alias == "Брат"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_bridge_without_original_title_uses_title(
+        self,
+        db_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """No original_title → OMDB queried with the extracted title as before."""
+        from filmoteka.domain.catalog.models import Film, MediaFile
+        from filmoteka.domain.importing.pipeline import run_import
+
+        search_info = {"title": "Брат", "year": 1997, "type": "movie"}
+        with patch(
+            "filmoteka.domain.importing.pipeline.deepseek_extract_search_info",
+            return_value=search_info,
+        ), patch(
+            "filmoteka.domain.importing.pipeline.omdb_search_poster_v2",
+            return_value=("http://img/brat.jpg", "omdb"),
+        ) as mock_poster:
+            root = tmp_path
+            video = root / "Брат.1997.WEB-DLRip.mkv"
+            _make_test_video(video)
+            config = _make_config(root)
+            run_import(config, db_session)
+
+        mock_poster.assert_called_once()
+        assert mock_poster.call_args.args[0].title == "Брат"
+
+        film = db_session.query(Film).one()
+        assert film.poster_url == "http://img/brat.jpg"
+        media = db_session.query(MediaFile).one()
+        assert media.search_title is None
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_bridge_falls_back_to_title_when_original_title_fails(
+        self,
+        db_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """OMDB miss on original_title → retry with extracted title."""
+        from filmoteka.domain.catalog.models import Film, MediaFile
+        from filmoteka.domain.importing.pipeline import run_import
+
+        search_info = {
+            "title": "Брат",
+            "original_title": "Brother",
+            "year": 1997,
+            "type": "movie",
+        }
+        mock = MagicMock(side_effect=[
+            None,
+            ("http://img/brat.jpg", "omdb"),
+        ])
+        with patch(
+            "filmoteka.domain.importing.pipeline.deepseek_extract_search_info",
+            return_value=search_info,
+        ), patch(
+            "filmoteka.domain.importing.pipeline.omdb_search_poster_v2",
+            mock,
+        ):
+            root = tmp_path
+            video = root / "Брат.1997.WEB-DLRip.mkv"
+            _make_test_video(video)
+            config = _make_config(root)
+            run_import(config, db_session)
+
+        titles = [c.args[0].title for c in mock.call_args_list]
+        assert titles == ["Brother", "Брат"]
+
+        film = db_session.query(Film).one()
+        assert film.poster_url == "http://img/brat.jpg"
+        media = db_session.query(MediaFile).one()
+        assert media.search_title == "Brother"
 
     @patch.object(settings, "omdb_api_key", None)
     def test_bridge_without_omdb_key_keeps_filename_level(
