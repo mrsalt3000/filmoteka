@@ -2321,7 +2321,18 @@
 
   **Verify:** unit-тесты Settings; ruff/mypy; `python -c "import ..."` с dev/.env.
 
-- [ ] **PROD-003** Серверные сессии, постоянный вход по cookie, отзыв сессий.
+- [x] **PROD-003** Серверные сессии, постоянный вход по cookie, отзыв сессий.
+
+  **Сделано (2026-12-20):** модель `UserSession` + миграция `f1a2b3c4d5e6`;
+  opaque-токены (хранится SHA-256), `domain/access/sessions.py` (создание,
+  idle/absolute TTL, throttled last_seen, отзыв, список, cleanup); `/auth/login`
+  и `/auth/register` выставляют HttpOnly `filmoteka_session` + читаемую
+  `filmoteka_csrf`, `remember=False` — без Max-Age; `/auth/logout`,
+  `/auth/logout-all`, `/auth/sessions`, `DELETE /auth/sessions/{id}`,
+  `/auth/csrf`; `_get_current_user`/`get_optional_current_user` принимают Bearer
+  или cookie и проверяют сессию; фронтенд переведён с localStorage на cookie +
+  CSRF-заголовок; JWT-код и зависимость `pyjwt` удалены; +13 интеграционных
+  тестов сессий. См. docs/progress.md.
 
   **Scope:** модель `UserSession` + миграция; сервис opaque-токенов (hash в БД);
   `POST /auth/login|register` создают сессию и выставляют HttpOnly cookie +

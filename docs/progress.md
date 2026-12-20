@@ -3984,3 +3984,43 @@
 - Checks: `pytest tests/unit/test_settings.py tests/unit/test_smoke.py -q` → 25 passed;
   `ruff check` по изменённым файлам → clean; `mypy settings.py` → clean.
 - Next task: PROD-003 — серверные сессии, постоянный вход по cookie, отзыв сессий.
+
+## Task Report: PROD-003 — 2026-12-20
+
+- Status: `done`
+- Summary: серверные сессии, постоянный вход по cookie, отзыв сессий.
+  - `domain/access/models.py`: `UserSession` (`token_hash`, TTL, `revoked_at`,
+    `remember`, IP/UA); миграция `f1a2b3c4d5e6_add_user_sessions.py`.
+  - `domain/access/sessions.py`: случайные opaque-токены (в БД только SHA-256),
+    idle/absolute TTL по роли (user 7 д / 30 д, admin 60 мин / 12 ч), throttled
+    `last_seen_at`, revoke/logout-all, список активных, cleanup старых.
+  - `domain/access/service.py`: JWT удалён, остались bcrypt и токен-хелперы;
+    `pyjwt` убран из зависимостей.
+  - `api/auth.py`: login/register создают сессию, выставляют HttpOnly
+    `filmoteka_session` (Secure в production, SameSite=Lax, Max-Age при
+    remember) и читаемую `filmoteka_csrf`; `/auth/logout`, `/auth/logout-all`,
+    `/auth/sessions`, `DELETE /auth/sessions/{id}`, `/auth/csrf`;
+    `_get_current_user`/`get_optional_current_user` принимают Bearer или cookie
+    и проверяют активность пользователя; `require_content_user` для PROD-007.
+  - `static/index.html`: localStorage-токен удалён, `fetch` same-origin +
+    `X-CSRF-Token` для небезопасных методов, `loadUser()` по `/auth/me`,
+    logout вызывает `/auth/logout`.
+  - Тесты: `tests/unit/test_auth_service.py` переписан на сессионные токены;
+    `tests/integration/test_auth.py` +13 тестов (cookie, HttpOnly, Max-Age,
+    remember=False, logout, две сессии, отзыв, logout-all, expired, idle,
+    inactive, CSRF endpoint, хранение только хешей); `test_media` поправлен на
+    сброс cookie для анонимного кейса.
+- Changed files: `src/filmoteka/domain/access/models.py`,
+  `src/filmoteka/domain/access/service.py`,
+  `src/filmoteka/domain/access/sessions.py`,
+  `src/filmoteka/api/auth.py`, `src/filmoteka/api/schemas/auth.py`,
+  `src/filmoteka/static/index.html`, `migrations/versions/f1a2b3c4d5e6_add_user_sessions.py`,
+  `pyproject.toml`, `tests/unit/test_auth_service.py`,
+  `tests/integration/test_auth.py`, `tests/integration/test_media.py`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/integration/test_media.py tests/integration/test_auth.py tests/unit/test_auth_service.py -q` → 75 passed; `pytest tests/e2e -q` → 5 passed; `pytest tests/integration/test_importing.py tests/integration/test_posters.py -q` → 60 passed; `ruff check` по изменённым Python-файлам → clean; `mypy` auth/sessions/service → clean; `node --check` встроенного JS → OK.
+- Known issues: полноскатный `pytest tests/integration` в этом окружении даёт
+  11 pre-existing падений поиска FTS в `test_catalog.py` (не связаны с auth);
+  при совместном прогоне с `test_migrations` часть тестов падает из-за
+  пересоздания тестовой БД (проверять наборами/последовательно).
+- Next task: PROD-004 — CSRF, security headers, TrustedHost, proxy, отключение docs.

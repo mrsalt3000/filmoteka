@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -448,6 +447,8 @@ class TestUpdateProgress:
     ) -> None:
         media = self._create_media(db_session)
         event = self._start_watch(client, media)
+        # Drop the cookie session set by _start_watch to test anonymous access.
+        client.cookies.clear()
 
         resp = client.patch(
             f"/media/{media.id}/watch/{event}/progress",

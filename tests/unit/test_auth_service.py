@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
-
-import jwt
-
 from filmoteka.domain.access.service import (
-    create_access_token,
-    decode_access_token,
+    generate_csrf_token,
+    generate_session_token,
     hash_password,
+    hash_session_token,
     verify_password,
 )
-from filmoteka.infrastructure.settings import settings
-
-ALGORITHM = "HS256"
 
 
 class TestPasswordHashing:
@@ -39,42 +33,28 @@ class TestPasswordHashing:
         assert h1 != h2
 
 
-class TestJWTToken:
-    """JWT creation and decoding."""
+class TestSessionTokens:
+    """Opaque session tokens are random and stored only as SHA-256 hashes."""
 
-    def test_create_and_decode_token(self) -> None:
-        user_id = 42
-        token = create_access_token(user_id)
-        decoded = decode_access_token(token)
-        assert decoded == user_id
+    def test_generated_tokens_are_unique_and_long_enough(self) -> None:
+        tokens = {generate_session_token() for _ in range(50)}
+        assert len(tokens) == 50
+        assert all(len(t) >= 40 for t in tokens)
 
-    def test_decode_invalid_token_returns_none(self) -> None:
-        assert decode_access_token("not.a.token") is None
+    def test_hash_is_deterministic_sha256_hex(self) -> None:
+        token = generate_session_token()
+        h1 = hash_session_token(token)
+        h2 = hash_session_token(token)
+        assert h1 == h2
+        assert len(h1) == 64
+        assert all(c in "0123456789abcdef" for c in h1)
 
-    def test_decode_empty_token_returns_none(self) -> None:
-        assert decode_access_token("") is None
+    def test_different_tokens_have_different_hashes(self) -> None:
+        assert hash_session_token("a") != hash_session_token("b")
 
-    def test_decode_expired_token_returns_none(self) -> None:
-        """A token with expiry in the past must be rejected."""
-        payload = {
-            "sub": "1",
-            "exp": datetime.now(UTC) - timedelta(hours=1),
-        }
-        expired_token = jwt.encode(
-            payload, settings.secret_key, algorithm=ALGORITHM
-        )
-        assert decode_access_token(expired_token) is None
+    def test_token_is_not_stored_verbatim(self) -> None:
+        token = generate_session_token()
+        assert token not in hash_session_token(token)
 
-    def test_decode_token_wrong_signature_returns_none(self) -> None:
-        """A token signed with a different key must be rejected."""
-        payload = {"sub": "1", "exp": datetime.now(UTC) + timedelta(hours=1)}
-        wrong_key_token = jwt.encode(
-            payload, "some-other-secret-key", algorithm=ALGORITHM
-        )
-        assert decode_access_token(wrong_key_token) is None
-
-    def test_decode_token_missing_sub_returns_none(self) -> None:
-        """A token without the 'sub' claim must be rejected."""
-        payload = {"exp": datetime.now(UTC) + timedelta(hours=1)}
-        token = jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
-        assert decode_access_token(token) is None
+    def test_csrf_tokens_are_unique(self) -> None:
+        assert generate_csrf_token() != generate_csrf_token()

@@ -13,16 +13,20 @@ VALID_AGE_GROUPS = frozenset({"0_6", "7_12", "13_17"})
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=2, max_length=128)
     password: str = Field(min_length=4, max_length=256)
+    remember: bool = True
 
 
 class LoginRequest(BaseModel):
     username: str
     password: str
+    remember: bool = True
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    csrf_token: str | None = None
+    expires_at: datetime | None = None
 
 
 class UserOut(BaseModel):
@@ -50,3 +54,24 @@ class AdminCreateUserRequest(BaseModel):
 
 class AdminUpdateUserRequest(BaseModel):
     age_group: str | None = None
+    is_active: bool | None = None
+
+
+class SessionOut(BaseModel):
+    id: int
+    created_at: datetime
+    last_seen_at: datetime
+    expires_at: datetime
+    remember: bool
+    ip_address: str | None = None
+    user_agent: str | None = None
+    current: bool = False
+
+
+class SessionListResponse(BaseModel):
+    items: list[SessionOut]
+    total: int
+
+
+class CsrfTokenResponse(BaseModel):
+    csrf_token: str

@@ -279,24 +279,46 @@ function toggleTheme() {
 setTheme(getTheme());
 
 // ── Auth state ─────────────────────────────────────────────────────
-const TOKEN_KEY = 'filmoteka-token';
 let currentUser = null;
 let editingFilmId = null;
 let listMode = 'movies';
 
-function getToken() { return localStorage.getItem(TOKEN_KEY); }
-function setToken(t) { localStorage.setItem(TOKEN_KEY, t); }
-function clearToken() { localStorage.removeItem(TOKEN_KEY); currentUser = null; }
+function getCookie(name) {
+  const prefix = name + '=';
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) return decodeURIComponent(trimmed.slice(prefix.length));
+  }
+  return '';
+}
+
+// Same-origin cookies carry the session; unsafe requests add the CSRF token.
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = async function(url, opts) {
+  opts = opts || {};
+  const method = (opts.method || 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrf = getCookie('filmoteka_csrf');
+    if (csrf) {
+      opts.headers = Object.assign({}, opts.headers || {}, { 'X-CSRF-Token': csrf });
+    }
+  }
+  if (opts.credentials === undefined) opts.credentials = 'same-origin';
+  return _nativeFetch(url, opts);
+};
+
+localStorage.removeItem('filmoteka-token');
 
 async function loadUser() {
-  const token = getToken();
-  if (!token) { currentUser = null; renderNav(); return; }
   try {
-    const resp = await fetch('/auth/me', { headers: { Authorization: `Bearer ${token}` } });
-    if (!resp.ok) { clearToken(); renderNav(); return; }
+    await fetch('/auth/csrf');
+  } catch {}
+  try {
+    const resp = await fetch('/auth/me');
+    if (!resp.ok) { currentUser = null; renderNav(); return; }
     currentUser = await resp.json();
   } catch {
-    clearToken();
+    currentUser = null;
   }
   renderNav();
 }
@@ -439,8 +461,6 @@ async function handleLogin() {
       body: JSON.stringify({ username, password }),
     });
     if (!resp.ok) throw new Error('Invalid username or password');
-    const data = await resp.json();
-    setToken(data.access_token);
     closeLogin();
     await loadUser();
     render();
@@ -450,7 +470,8 @@ async function handleLogin() {
 }
 
 async function handleLogout() {
-  clearToken();
+  try { await fetch('/auth/logout', { method: 'POST' }); } catch {}
+  currentUser = null;
   renderNav();
   if (currentRoute().view === 'admin') navigate('list');
   else render();
@@ -479,9 +500,8 @@ async function api(path) {
 }
 
 async function apiAuth(path, method, body) {
-  const token = getToken();
-  const opts = { method: method || 'GET', headers: { Authorization: `Bearer ${token}` } };
-  if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const opts = { method: method || 'GET' };
+  if (body) { opts.headers = { 'Content-Type': 'application/json' }; opts.body = JSON.stringify(body); }
   const resp = await fetch(path, opts);
   if (!resp.ok) {
     document.getElementById('offline-banner').style.display = 'block';
@@ -1303,10 +1323,8 @@ async function loadConflicts() {
 async function deleteConflictMedia(mediaId) {
   if (!confirm('Delete this media file? This cannot be undone.')) return;
   try {
-    const token = getToken();
     await fetch(`/admin/media/${mediaId}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
     });
     loadConflicts();
   } catch (e) {
@@ -1317,10 +1335,8 @@ async function deleteConflictMedia(mediaId) {
 async function keepEdition(filmId, editionId) {
   if (!confirm('Keep only this edition — remove all others?')) return;
   try {
-    const token = getToken();
     await fetch(`/admin/conflicts/${filmId}/keep-edition/${editionId}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
     });
     loadConflicts();
   } catch (e) {
@@ -1331,10 +1347,8 @@ async function keepEdition(filmId, editionId) {
 async function resolveConflict(filmId) {
   if (!confirm(`Mark film as resolved?`)) return;
   try {
-    const token = getToken();
     await fetch(`/admin/conflicts/${filmId}/resolve`, {
       method: 'PATCH',
-      headers: { Authorization: `Bearer ${token}` },
     });
     loadConflicts();
   } catch (e) {
@@ -1389,10 +1403,8 @@ async function loadWatchStats() {
 async function resetUserStats(userId, username) {
   if (!confirm(`Reset watch history for user "${username}"? This cannot be undone.`)) return;
   try {
-    const token = getToken();
     const resp = await fetch(`/admin/watch-stats/${userId}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
     loadWatchStats();
