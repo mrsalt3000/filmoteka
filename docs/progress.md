@@ -3830,6 +3830,7 @@
   - `pytest tests/integration/test_posters.py -q`: 15 passed (7 базовых + 8 новых); `test_admin.py`: 95 passed; `test_importing.py`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY)
   - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет; `node --check`: OK
   - Живой прогон (temp uvicorn :8038/:8040, temp БД, temp POSTERS_DIR, локальный HTTP-сервер): run1 `checked=3, cached=2, failed=1, already_cached=1`; run2 перезапросил только 404; run3 `0/0/0/3`; cancel между фильмами работает; OMDB/DeepSeek не вызывались; всё временное убрано; main/dev-БД не тронуты
+  - Живой прогон на реальной библиотеке после перезапуска сервиса (job #6): `checked=115, cached=60, failed=55, already_cached=197`, `errors=[]`; локальных постеров стало 257 из 312 (55 старых URL — 404/таймаут Amazon); OMDB на момент проверки всё ещё отвечает 401 `Request limit reached!`
   - Independent acceptance: ACCEPTED
 - Known issues / хвосты (неблокирующие):
   - `pollJob` по умолчанию ограничен 20 минутами — для 115 недостающих с таймаутами 10 с запас ~50 с; лучше передавать `{ maxIterations: null }` как у скана
