@@ -4,9 +4,10 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from filmoteka.api.admin import router as admin_router
@@ -25,6 +26,10 @@ from filmoteka.domain.tasks import (
 from filmoteka.infrastructure.database import SessionLocal
 from filmoteka.infrastructure.library_config import load_library_config
 from filmoteka.infrastructure.logging_config import setup_json_logging
+from filmoteka.infrastructure.security import (
+    CsrfMiddleware,
+    SecurityHeadersMiddleware,
+)
 from filmoteka.infrastructure.settings import settings
 
 # ── Structured JSON logging ────────────────────────────────────
@@ -126,9 +131,42 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
 
+_RESERVED_SPA_PREFIXES = (
+    "api/",
+    "auth/",
+    "admin/",
+    "films",
+    "series",
+    "media/",
+    "posters/",
+    "me/",
+    "health",
+    "docs",
+    "redoc",
+    "openapi.json",
+)
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="Filmoteka", version=settings.version, lifespan=_lifespan)
-    app.add_middleware(RequestLogMiddleware)  # type: ignore[arg-type]
+    docs_enabled = settings.docs_enabled_effective
+    app = FastAPI(
+        title="Filmoteka",
+        version=settings.version,
+        lifespan=_lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+    # Order matters: add_middleware puts each new middleware outside the
+    # previous ones, so SecurityHeaders ends up outermost.
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=settings.allowed_hosts_list,
+        www_redirect=False,
+    )
+    app.add_middleware(RequestLogMiddleware)
+    app.add_middleware(CsrfMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(admin_router)
@@ -154,7 +192,21 @@ def create_app() -> FastAPI:
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str) -> FileResponse:
-            # Don't interfere with API paths — FastAPI checks these last
+            if full_path.startswith(_RESERVED_SPA_PREFIXES) or full_path in {
+                "api",
+                "auth",
+                "admin",
+                "films",
+                "series",
+                "media",
+                "posters",
+                "me",
+                "health",
+                "docs",
+                "redoc",
+                "openapi.json",
+            }:
+                raise HTTPException(status_code=404, detail="Not found")
             return FileResponse(str(index))
 
     return app

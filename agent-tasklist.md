@@ -2346,7 +2346,18 @@
 
   **Verify:** unit + integration auth/sessions; live curl с cookie jar.
 
-- [ ] **PROD-004** CSRF, security headers, TrustedHost, доверие proxy, отключение docs.
+- [x] **PROD-004** CSRF, security headers, TrustedHost, доверие proxy, отключение docs.
+
+  **Сделано (2026-12-20):** `infrastructure/security.py`: `CsrfMiddleware`
+  (double-submit cookie+header для небезопасных запросов с cookie-сессией;
+  Bearer освобождён; login/register/csrf освобождены; 403 JSON),
+  `SecurityHeadersMiddleware` (CSP, X-Content-Type-Options, X-Frame-Options,
+  Referrer-Policy, Permissions-Policy, HSTS в production, no-store на
+  /auth,/me,/admin, удаление Server); `app.py`: `TrustedHostMiddleware` по
+  ALLOWED_HOSTS, отключение docs/redoc/openapi в production, SPA catch-all не
+  перехватывает служебные API/docs пути; `/health` в production только admin;
+  фронтенд уже шлёт `X-CSRF-Token` (PROD-003); +14 интеграционных тестов.
+  См. docs/progress.md.
 
   **Scope:** middleware CSRF (double-submit cookie+header, Bearer освобождён),
   `GET /auth/csrf`; middleware security headers + CSP; `TrustedHostMiddleware` по

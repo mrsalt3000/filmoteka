@@ -1,21 +1,26 @@
-"""Public health/info endpoints — no auth required.
+"""Health endpoints.
 
-* ``GET /health/live`` — trivial liveness probe (always 200).
-* ``GET /health`` — readiness probe (checks DB, Redis, and OMDB).
+* ``GET /health/live`` — trivial liveness probe (always 200, public).
+* ``GET /health`` — readiness probe (DB, Redis, external providers).
+  In production only an authenticated administrator may read it.
 """
+
+# ruff: noqa: B008  FastAPI requires Depends() in function signatures
 
 from __future__ import annotations
 
 import logging
 from urllib.request import Request, urlopen
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException, status
 from redis import Redis as RedisClient
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from filmoteka.api.auth import get_optional_current_user
 from filmoteka.api.schemas.watch import ComponentStatus, HealthResponse
+from filmoteka.domain.access.models import User
 from filmoteka.infrastructure.database import SessionLocal
 from filmoteka.infrastructure.settings import settings
 
@@ -31,8 +36,21 @@ def health_live() -> dict[str, str]:
 
 
 @router.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
+def health(
+    current_user: User | None = Depends(get_optional_current_user),
+) -> HealthResponse:
     """Return overall service readiness — checks DB, Redis, and OMDB."""
+    if settings.is_production:
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+            )
+        if current_user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
     # ── Database ──
     db_status = "ok"
     try:

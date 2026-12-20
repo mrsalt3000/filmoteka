@@ -4024,3 +4024,27 @@
   при совместном прогоне с `test_migrations` часть тестов падает из-за
   пересоздания тестовой БД (проверять наборами/последовательно).
 - Next task: PROD-004 — CSRF, security headers, TrustedHost, proxy, отключение docs.
+
+## Task Report: PROD-004 — 2026-12-20
+
+- Status: `done`
+- Summary: CSRF, security headers, TrustedHost, отключение docs, health по роли.
+  - `infrastructure/security.py`: `CsrfMiddleware` (double-submit `filmoteka_csrf`
+    cookie + `X-CSRF-Token`; проверяется только для небезопасных методов с
+    cookie-сессией; Bearer-клиенты и login/register/csrf освобождены; 403 JSON);
+    `SecurityHeadersMiddleware` (CSP с `'unsafe-inline'` для inline SPA,
+    X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy,
+    HSTS `max-age=15552000` в production, `Cache-Control: no-store` на
+    `/auth`/`/me`/`/admin`, удаление `Server`).
+  - `app.py`: `TrustedHostMiddleware` по `ALLOWED_HOSTS`; в production
+    `docs_url/redoc_url/openapi_url=None`; SPA catch-all отдаёт 404 на
+    служебные и API-префиксы вместо index.html.
+  - `api/health.py`: `/health` в production требует admin (401/403), `/health/live`
+    остаётся публичным.
+  - `tests/integration/test_security.py`: 14 тестов (headers dev/prod, HSTS,
+    no-store, docs, SPA, Host, health 401/403, CSRF cookie/Bearer/logout/login).
+- Changed files: `src/filmoteka/infrastructure/security.py`, `src/filmoteka/app.py`,
+  `src/filmoteka/api/health.py`, `tests/integration/test_security.py`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/integration/test_auth.py tests/integration/test_security.py tests/integration/test_media.py tests/integration/test_admin.py -q` → 187 passed; `pytest tests/unit -q` → 339 passed, 3 pre-existing errors (`test_health`, main DB schema); `ruff` и `mypy` по изменённым файлам → clean.
+- Next task: PROD-005 — парольная политика, защита логина, закрытие регистрации, bootstrap-администратор.
