@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -778,7 +780,8 @@ class TestAdminPosterQuota:
         ), patch(
             "filmoteka.api.admin.cache_poster",
         ):
-            result = _run_fill_missing(db=db_session)
+            # Deterministic call order for exact call-count assertions.
+            result = _run_fill_missing(db=db_session, max_workers=1)
 
         assert result is not None
         assert result["total"] == 3
@@ -813,7 +816,8 @@ class TestAdminPosterQuota:
         ), patch(
             "filmoteka.api.admin.cache_poster",
         ):
-            result = _run_refresh_all(db=db_session)
+            # Deterministic call order for exact call-count assertions.
+            result = _run_refresh_all(db=db_session, max_workers=1)
 
         assert result is not None
         assert result["total"] == 3
@@ -826,6 +830,368 @@ class TestAdminPosterQuota:
             Film.poster_url == "http://new/ok.jpg"
         ).all()
         assert len(refreshed) == 1
+
+
+class TestAdminPosterParallel:
+    """POSTER-011 — poster jobs use a bounded worker pool."""
+
+    @staticmethod
+    def _add_films(
+        db_session: Session,
+        count: int,
+        *,
+        prefix: str,
+        with_old_poster: bool = False,
+    ) -> list[Film]:
+        films: list[Film] = []
+        for i in range(count):
+            kwargs: dict[str, object] = {
+                "title": f"{prefix} {i}",
+                "year": 2020 + i,
+            }
+            if with_old_poster:
+                kwargs["poster_url"] = f"http://old/{prefix}-{i}.jpg"
+                kwargs["poster_source"] = "old"
+            films.append(Film(**kwargs))
+        db_session.add_all(films)
+        db_session.commit()
+        for film in films:
+            db_session.refresh(film)
+        return films
+
+    @staticmethod
+    def _parallel_mock(
+        delay: float,
+    ) -> tuple[object, dict[str, int], threading.Lock]:
+        lock = threading.Lock()
+        state = {"active": 0, "max_active": 0, "calls": 0}
+
+        def fake(
+            cleaned: object,
+            api_key: str,
+            type_: str | None = None,
+            context: object = None,
+        ) -> tuple[str, str]:
+            with lock:
+                state["active"] += 1
+                state["calls"] += 1
+                state["max_active"] = max(
+                    state["max_active"], state["active"],
+                )
+            time.sleep(delay)
+            with lock:
+                state["active"] -= 1
+            title = getattr(cleaned, "title", "x")
+            return (f"http://img/{title}.jpg", "omdb")
+
+        return fake, state, lock
+
+    @staticmethod
+    def _progress_entries() -> list[object]:
+        from filmoteka.api import admin as admin_module
+
+        job_id = admin_module._active_poster_job_id or 0
+        return list(admin_module._poster_progress.get(job_id, []))
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_runs_lookups_in_parallel(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        films = self._add_films(db_session, 4, prefix="Parallel")
+        fake, state, _ = self._parallel_mock(delay=0.15)
+
+        started = time.monotonic()
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=fake,
+        ), patch(
+            "filmoteka.api.admin.cache_poster", return_value=None,
+        ) as mock_cache:
+            result = _run_fill_missing(db=db_session, max_workers=4)
+        elapsed = time.monotonic() - started
+
+        assert result is not None
+        assert result["total"] == 4
+        assert result["updated"] == 4
+        assert result["skipped"] == 0
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is False
+        assert result["skipped_due_to_quota"] == 0
+        assert state["calls"] == 4
+        assert state["max_active"] >= 2
+        # Serial execution would take at least 4 × 0.15 = 0.6 s.
+        assert elapsed < 0.45
+        assert mock_cache.call_count == 4
+
+        for film in films:
+            db_session.refresh(film)
+            assert film.poster_url == f"http://img/{film.title}.jpg"
+            assert film.poster_source == "omdb"
+
+        entries = self._progress_entries()
+        assert len(entries) == 4
+        assert all(e.status == "completed" for e in entries)
+        by_id = {e.film_id: e for e in entries}
+        for film in films:
+            assert by_id[film.id].poster_url == f"http://img/{film.title}.jpg"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_refresh_all_runs_lookups_in_parallel(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_refresh_all
+
+        films = self._add_films(
+            db_session, 4, prefix="RefreshPar", with_old_poster=True,
+        )
+        fake, state, _ = self._parallel_mock(delay=0.15)
+
+        started = time.monotonic()
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=fake,
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_refresh_all(db=db_session, max_workers=4)
+        elapsed = time.monotonic() - started
+
+        assert result is not None
+        assert result["total"] == 4
+        assert result["updated"] == 4
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is False
+        assert state["max_active"] >= 2
+        assert elapsed < 0.45
+        for film in films:
+            db_session.refresh(film)
+            assert film.poster_url == f"http://img/{film.title}.jpg"
+        entries = self._progress_entries()
+        assert len(entries) == 4
+        assert all(e.status == "completed" for e in entries)
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_parallel_quota_stops_quickly(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+        from filmoteka.infrastructure.metadata_providers import OmdbQuotaExceeded
+
+        films = self._add_films(db_session, 8, prefix="QuotaPar")
+        lock = threading.Lock()
+        calls = [0]
+
+        def quota_mock(
+            cleaned: object,
+            api_key: str,
+            type_: str | None = None,
+            context: object = None,
+        ) -> tuple[str, str]:
+            with lock:
+                calls[0] += 1
+            time.sleep(0.02)
+            raise OmdbQuotaExceeded("Request limit reached!")
+
+        started = time.monotonic()
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=quota_mock,
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=3)
+        elapsed = time.monotonic() - started
+
+        assert result is not None
+        assert result["total"] == 8
+        assert result["updated"] == 0
+        assert result["skipped"] == 8
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is True
+        assert result["skipped_due_to_quota"] == 7
+        # Only the initially dispatched batch may hit the network.
+        assert 1 <= calls[0] <= 3
+        assert elapsed < 1.0
+        for film in films:
+            db_session.refresh(film)
+            assert film.poster_url is None
+        entries = self._progress_entries()
+        assert len(entries) == 8
+        assert all(e.status == "skipped" for e in entries)
+        assert not any(e.status == "processing" for e in entries)
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_refresh_all_parallel_quota_preserves_old_posters(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_refresh_all
+        from filmoteka.infrastructure.metadata_providers import OmdbQuotaExceeded
+
+        films = self._add_films(
+            db_session, 6, prefix="RefreshQuotaPar", with_old_poster=True,
+        )
+        lock = threading.Lock()
+        calls = [0]
+
+        def quota_mock(
+            cleaned: object,
+            api_key: str,
+            type_: str | None = None,
+            context: object = None,
+        ) -> tuple[str, str]:
+            with lock:
+                calls[0] += 1
+            raise OmdbQuotaExceeded("Request limit reached!")
+
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=quota_mock,
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_refresh_all(db=db_session, max_workers=3)
+
+        assert result is not None
+        assert result["total"] == 6
+        assert result["updated"] == 0
+        assert result["skipped"] == 6
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is True
+        assert result["skipped_due_to_quota"] == 5
+        assert 1 <= calls[0] <= 3
+        for film in films:
+            db_session.refresh(film)
+            assert film.poster_url == f"http://old/RefreshQuotaPar-{films.index(film)}.jpg"
+        entries = self._progress_entries()
+        assert len(entries) == 6
+        assert all(e.status == "skipped" for e in entries)
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_cancel_stops_dispatch_and_commits_processed(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        films = self._add_films(db_session, 6, prefix="CancelPar")
+        lock = threading.Lock()
+        calls: list[str] = []
+
+        def fake(
+            cleaned: object,
+            api_key: str,
+            type_: str | None = None,
+            context: object = None,
+        ) -> tuple[str, str]:
+            with lock:
+                calls.append(str(getattr(cleaned, "title", "x")))
+            time.sleep(0.02)
+            title = getattr(cleaned, "title", "x")
+            return (f"http://img/{title}.jpg", "omdb")
+
+        checks = [0]
+
+        def fake_should_stop(*_a: object, **_kw: object) -> bool:
+            checks[0] += 1
+            return checks[0] >= 2
+
+        started = time.monotonic()
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=fake,
+        ), patch(
+            "filmoteka.api.admin.cache_poster", return_value=None,
+        ), patch(
+            "filmoteka.api.admin.should_stop", side_effect=fake_should_stop,
+        ):
+            result = _run_fill_missing(db=db_session, max_workers=2)
+        elapsed = time.monotonic() - started
+
+        assert result is not None
+        assert result["total"] == 6
+        assert 1 <= result["updated"] <= 2
+        assert result["skipped"] == 6 - result["updated"]
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is False
+        assert 1 <= len(calls) <= 2
+        assert elapsed < 1.0
+        persisted = db_session.query(Film).filter(
+            Film.poster_url.isnot(None)
+        ).count()
+        assert persisted == result["updated"]
+        entries = self._progress_entries()
+        assert len(entries) == 6
+        assert all(e.status in ("completed", "skipped") for e in entries)
+        assert sum(e.status == "completed" for e in entries) == result["updated"]
+        # Remaining films must not have been touched.
+        untouched = [
+            f for f in films
+            if db_session.get(Film, f.id).poster_url is None
+        ]
+        assert len(untouched) >= 4
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_cancel_before_start_makes_no_calls(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        self._add_films(db_session, 3, prefix="CancelEarly")
+
+        mock = MagicMock(side_effect=AssertionError("no lookup expected"))
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", mock,
+        ), patch(
+            "filmoteka.api.admin.should_stop", return_value=True,
+        ):
+            result = _run_fill_missing(db=db_session, max_workers=3)
+
+        assert result is not None
+        assert result["total"] == 3
+        assert result["updated"] == 0
+        assert result["skipped"] == 3
+        assert result["errors"] == []
+        assert mock.call_count == 0
+        entries = self._progress_entries()
+        assert len(entries) == 3
+        assert all(e.status == "skipped" for e in entries)
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_worker_error_is_recorded_not_fatal(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        good = Film(title="Good Worker Film", year=2020)
+        bad = Film(title="Bad Worker Film", year=2021)
+        db_session.add_all([good, bad])
+        db_session.commit()
+        db_session.refresh(good)
+        db_session.refresh(bad)
+        good_id, bad_id = good.id, bad.id
+
+        def fake(
+            cleaned: object,
+            api_key: str,
+            type_: str | None = None,
+            context: object = None,
+        ) -> tuple[str, str]:
+            title = str(getattr(cleaned, "title", ""))
+            if title.startswith("Bad"):
+                raise RuntimeError("worker boom")
+            return (f"http://img/{title}.jpg", "omdb")
+
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", side_effect=fake,
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=2)
+
+        assert result is not None
+        assert result["total"] == 2
+        assert result["updated"] == 1
+        assert result["skipped"] == 1
+        assert result["quota_exhausted"] is False
+        assert len(result["errors"]) == 1
+        assert f"Film #{bad_id}" in result["errors"][0]
+        assert "worker boom" in result["errors"][0]
+        db_session.refresh(good)
+        db_session.refresh(bad)
+        assert good.poster_url == "http://img/Good Worker Film.jpg"
+        assert bad.poster_url is None
+        by_id = {e.film_id: e for e in self._progress_entries()}
+        assert by_id[good_id].status == "completed"
+        assert by_id[bad_id].status == "error"
+        assert by_id[bad_id].error == "worker boom"
 
 
 class TestAdminFilmEdit:

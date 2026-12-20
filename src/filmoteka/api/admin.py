@@ -7,6 +7,8 @@ from __future__ import annotations
 import logging
 import subprocess
 import threading
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -1019,7 +1021,223 @@ def _build_poster_progress_entries(
     return entries
 
 
-def _run_fill_missing(db: Session | None = None) -> dict | None:
+# Bounded worker pool for parallel OMDB lookups in poster jobs.
+_POSTER_JOB_MAX_WORKERS = 5
+
+
+@dataclass
+class _PosterLookupSpec:
+    """Per-film OMDB lookup data prepared in the main thread."""
+
+    film: Film
+    search_type: str | None
+    candidates: list[CleanedTitle]
+
+
+def _poster_lookup_worker(
+    film_id: int,
+    search_type: str | None,
+    candidates: list[CleanedTitle],
+    api_key: str,
+    context: OmdbSearchContext,
+    search_fn: Callable[..., tuple[str, str] | None],
+    cache_fn: Callable[[str, int, str | None], object],
+    stop_event: threading.Event,
+) -> tuple[str, str] | None:
+    """Run OMDB lookup (and poster cache download) for one film in a worker.
+
+    Runs off the main thread and must never touch the SQLAlchemy session or
+    the in-memory progress table: it only does network I/O and uses the
+    thread-safe :class:`OmdbSearchContext`.  Raises
+    :class:`OmdbQuotaExceeded` when the quota is exhausted so the main thread
+    stops dispatching further films.
+    """
+    for cleaned in candidates:
+        if stop_event.is_set():
+            return None
+        if context.quota_exhausted:
+            raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
+        result = search_fn(cleaned, api_key, type_=search_type, context=context)
+        if result is not None:
+            if not stop_event.is_set():
+                cache_fn("film", film_id, result[0])
+            return result
+    return None
+
+
+def _run_poster_job(
+    films: list[Film],
+    db: Session,
+    api_key: str,
+    *,
+    max_workers: int = _POSTER_JOB_MAX_WORKERS,
+) -> dict[str, object]:
+    """Look up posters for *films* in a bounded pool of worker threads.
+
+    Preparation (DB reads, candidate titles) and all DB/progress writes stay
+    in the calling thread; workers only perform network lookups with a shared
+    :class:`OmdbSearchContext` and the best-effort poster download.  Quota
+    exhaustion or cancellation stops dispatching new work, marks the
+    remaining entries ``skipped`` and returns the counters expected by the
+    poster jobs (the caller commits).
+    """
+    job_id = _active_poster_job_id or 0
+    context = OmdbSearchContext()
+    search_fn: Callable[..., tuple[str, str] | None] = omdb_search_poster_v2
+    cache_fn: Callable[[str, int, str | None], object] = cache_poster
+
+    # Initialise the progress table (all queued) and precompute lookup specs
+    # in the main thread — ORM relationships must not be touched by workers.
+    progress = _build_poster_progress_entries(films, db)
+    specs: list[_PosterLookupSpec] = []
+    for film in films:
+        search_title, search_type, search_year = _poster_search_info(film, db)
+        candidates = _poster_search_candidates(film, db)
+        if search_title and search_title not in candidates:
+            candidates.insert(0, search_title)
+        specs.append(_PosterLookupSpec(
+            film=film,
+            search_type=search_type,
+            candidates=[
+                CleanedTitle(title, search_year) for title in candidates
+            ],
+        ))
+    with _poster_lock:
+        _poster_progress[job_id] = progress
+
+    total = len(films)
+    updated = 0
+    errors: list[str] = []
+    quota_skipped = 0
+    quota_stopped = False
+    cancelled = False
+    stop_event = threading.Event()
+    workers = max(1, max_workers)
+    next_idx = 0
+    pending: dict[Future[tuple[str, str] | None], int] = {}
+
+    executor = ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="poster-lookup",
+    )
+    try:
+        while True:
+            if context.quota_exhausted:
+                quota_stopped = True
+            if cancelled:
+                break
+            if quota_stopped:
+                if not pending:
+                    break
+            else:
+                if next_idx < total and len(pending) < workers:
+                    if should_stop(job_id, _background_session_factory):
+                        _logger.info(
+                            "Poster job %d cancelled — stopping", job_id,
+                        )
+                        cancelled = True
+                        stop_event.set()
+                        break
+                    while len(pending) < workers and next_idx < total:
+                        spec = specs[next_idx]
+                        with _poster_lock:
+                            progress[next_idx].status = "processing"
+                        fut = executor.submit(
+                            _poster_lookup_worker,
+                            spec.film.id,
+                            spec.search_type,
+                            spec.candidates,
+                            api_key,
+                            context,
+                            search_fn,
+                            cache_fn,
+                            stop_event,
+                        )
+                        pending[fut] = next_idx
+                        next_idx += 1
+                if not pending:
+                    break
+
+            done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
+            quota_in_batch = False
+            for fut in sorted(done, key=lambda f: pending[f]):
+                idx = pending.pop(fut)
+                spec = specs[idx]
+                try:
+                    result = fut.result()
+                except OmdbQuotaExceeded:
+                    quota_in_batch = True
+                    context.mark_quota_exhausted()
+                    quota_skipped += 1
+                    _logger.debug(
+                        "Poster job %d — OMDB quota exhausted, "
+                        "skipping remaining films",
+                        job_id,
+                    )
+                    with _poster_lock:
+                        entry = progress[idx]
+                        entry.status = "skipped"
+                        entry.error = "OMDB quota exhausted"
+                except Exception as exc:
+                    errors.append(
+                        f"Film #{spec.film.id} ({spec.film.title}): {exc}",
+                    )
+                    with _poster_lock:
+                        entry = progress[idx]
+                        entry.status = "error"
+                        entry.error = str(exc)
+                else:
+                    if result is not None:
+                        spec.film.poster_url, spec.film.poster_source = result
+                        updated += 1
+                    with _poster_lock:
+                        entry = progress[idx]
+                        entry.status = "completed"
+                        if result is not None:
+                            entry.poster_url = result[0]
+
+            if quota_in_batch or context.quota_exhausted:
+                quota_stopped = True
+                continue
+            if should_stop(job_id, _background_session_factory):
+                _logger.info("Poster job %d cancelled — stopping", job_id)
+                cancelled = True
+                stop_event.set()
+                break
+    finally:
+        stop_event.set()
+        executor.shutdown(wait=not cancelled, cancel_futures=True)
+
+    if quota_stopped:
+        remaining = total - next_idx
+        if remaining > 0:
+            with _poster_lock:
+                for entry in progress[next_idx:]:
+                    entry.status = "skipped"
+            quota_skipped += remaining
+    elif cancelled:
+        with _poster_lock:
+            for entry in progress:
+                if entry.status in ("queued", "processing"):
+                    entry.status = "skipped"
+
+    quota_exhausted = context.quota_exhausted
+    skipped_due_to_quota = (
+        max(0, quota_skipped - 1) if quota_exhausted else 0
+    )
+    return {
+        "total": total,
+        "updated": updated,
+        "skipped": total - updated,
+        "errors": errors,
+        "quota_exhausted": quota_exhausted,
+        "skipped_due_to_quota": skipped_due_to_quota,
+    }
+
+
+def _run_fill_missing(
+    db: Session | None = None,
+    max_workers: int = _POSTER_JOB_MAX_WORKERS,
+) -> dict | None:
     """Query films without posters and fill via OMDB v2.
 
     Progress is written to the in-memory ``_poster_progress`` dict,
@@ -1033,63 +1251,11 @@ def _run_fill_missing(db: Session | None = None) -> dict | None:
         api_key: str = settings.omdb_api_key
 
         films = db.query(Film).filter(Film.poster_url.is_(None)).all()
-        updated = 0
-        errors: list[str] = []
-        context = OmdbSearchContext()
-        skipped_due_to_quota = 0
-
-        # Initialise in-memory progress table (all queued).
-        progress = _build_poster_progress_entries(films, db)
-        job_id = _active_poster_job_id or 0
-        with _poster_lock:
-            _poster_progress[job_id] = progress
-
-        for idx, film in enumerate(films):
-            if context.quota_exhausted:
-                skipped_due_to_quota += len(films) - idx
-                with _poster_lock:
-                    for entry in progress[idx:]:
-                        entry.status = "skipped"
-                break
-
-            # ── Check for cancellation ──
-            if should_stop(job_id, _background_session_factory):
-                _logger.info("Poster job %d cancelled — stopping", job_id)
-                break
-
-            with _poster_lock:
-                progress[idx].status = "processing"
-
-            try:
-                result = _lookup_poster_v2(film, db, api_key, context=context)
-                if result is not None:
-                    film.poster_url, film.poster_source = result
-                    cache_poster("film", film.id, film.poster_url)
-                    updated += 1
-                with _poster_lock:
-                    progress[idx].status = "completed"
-                    if result is not None:
-                        progress[idx].poster_url = result[0]
-            except OmdbQuotaExceeded as exc:
-                context.mark_quota_exhausted()
-                _logger.debug(
-                    "Poster job %d — OMDB quota exhausted, skipping remaining films: %s",
-                    job_id, exc,
-                )
-                with _poster_lock:
-                    progress[idx].status = "skipped"
-                    progress[idx].error = "OMDB quota exhausted"
-            except Exception as exc:
-                errors.append(f"Film #{film.id} ({film.title}): {exc}")
-                with _poster_lock:
-                    progress[idx].status = "error"
-                    progress[idx].error = str(exc)
-
+        result = _run_poster_job(
+            films, db, api_key, max_workers=max_workers,
+        )
         db.commit()
-        return {"total": len(films), "updated": updated,
-                "skipped": len(films) - updated, "errors": errors,
-                "quota_exhausted": context.quota_exhausted,
-                "skipped_due_to_quota": skipped_due_to_quota}
+        return result
     except Exception:
         db.rollback()
         raise
@@ -1124,7 +1290,10 @@ def poster_refresh_all(
     return {"job_id": job.id, "status": "pending", "type": "poster_refresh_all"}
 
 
-def _run_refresh_all(db: Session | None = None) -> dict | None:
+def _run_refresh_all(
+    db: Session | None = None,
+    max_workers: int = _POSTER_JOB_MAX_WORKERS,
+) -> dict | None:
     """Refresh posters for all films via OMDB v2.
 
     Progress is written to the in-memory ``_poster_progress`` dict,
@@ -1138,63 +1307,11 @@ def _run_refresh_all(db: Session | None = None) -> dict | None:
         api_key: str = settings.omdb_api_key
 
         films = db.query(Film).all()
-        updated = 0
-        errors: list[str] = []
-        context = OmdbSearchContext()
-        skipped_due_to_quota = 0
-
-        # Initialise in-memory progress table (all queued).
-        progress = _build_poster_progress_entries(films, db)
-        job_id = _active_poster_job_id or 0
-        with _poster_lock:
-            _poster_progress[job_id] = progress
-
-        for idx, film in enumerate(films):
-            if context.quota_exhausted:
-                skipped_due_to_quota += len(films) - idx
-                with _poster_lock:
-                    for entry in progress[idx:]:
-                        entry.status = "skipped"
-                break
-
-            # ── Check for cancellation ──
-            if should_stop(job_id, _background_session_factory):
-                _logger.info("Poster job %d cancelled — stopping", job_id)
-                break
-
-            with _poster_lock:
-                progress[idx].status = "processing"
-
-            try:
-                result = _lookup_poster_v2(film, db, api_key, context=context)
-                if result is not None:
-                    film.poster_url, film.poster_source = result
-                    cache_poster("film", film.id, film.poster_url)
-                    updated += 1
-                with _poster_lock:
-                    progress[idx].status = "completed"
-                    if result is not None:
-                        progress[idx].poster_url = result[0]
-            except OmdbQuotaExceeded as exc:
-                context.mark_quota_exhausted()
-                _logger.debug(
-                    "Poster job %d — OMDB quota exhausted, skipping remaining films: %s",
-                    job_id, exc,
-                )
-                with _poster_lock:
-                    progress[idx].status = "skipped"
-                    progress[idx].error = "OMDB quota exhausted"
-            except Exception as exc:
-                errors.append(f"Film #{film.id} ({film.title}): {exc}")
-                with _poster_lock:
-                    progress[idx].status = "error"
-                    progress[idx].error = str(exc)
-
+        result = _run_poster_job(
+            films, db, api_key, max_workers=max_workers,
+        )
         db.commit()
-        return {"total": len(films), "updated": updated,
-                "skipped": len(films) - updated, "errors": errors,
-                "quota_exhausted": context.quota_exhausted,
-                "skipped_due_to_quota": skipped_due_to_quota}
+        return result
     except Exception:
         db.rollback()
         raise

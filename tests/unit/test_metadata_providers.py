@@ -10,10 +10,12 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
+from filmoteka.infrastructure import metadata_providers
 from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
     OmdbQuotaExceeded,
     OmdbSearchContext,
+    _omdb_request,
     clean_title_for_omdb,
     detect_search_type,
     omdb_search_poster,
@@ -21,6 +23,12 @@ from filmoteka.infrastructure.metadata_providers import (
 )
 
 PATCH_TARGET = "filmoteka.infrastructure.metadata_providers.urlopen"
+
+
+@pytest.fixture(autouse=True)
+def _fast_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable retry pauses so the retry tests run instantly."""
+    monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 0.0)
 
 
 def _mock_response(status: int, body: bytes) -> MagicMock:
@@ -525,6 +533,255 @@ class TestOmdbQuotaAndCache:
 
         assert result is None
         assert mock_urlopen.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Transient-network retries (POSTER-011)
+# ---------------------------------------------------------------------------
+
+
+class TestOmdbRetries:
+    """_omdb_request retries transient network failures, not client errors."""
+
+    API_KEY = "test_key_retry"
+    LOGGER = "filmoteka.infrastructure.metadata_providers"
+
+    @staticmethod
+    def _ok_body(title: str = "My Movie", poster: str = "http://p.jpg") -> bytes:
+        return (
+            '{"Title": "' + title + '", "Poster": "' + poster + '", '
+            '"Response": "True"}'
+        ).encode()
+
+    def test_urlerror_retried_then_success(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """URLError on the first attempt → same request retried and succeeds."""
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET,
+            side_effect=[
+                URLError("connection reset by peer"),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+        retry_warnings = [
+            r for r in caplog.records
+            if r.name == self.LOGGER
+            and r.levelno == logging.WARNING
+            and "attempt 1/3" in r.getMessage()
+        ]
+        assert len(retry_warnings) == 1
+        assert retry_warnings[0].exc_info is None
+
+    def test_timeout_retried_then_success(self) -> None:
+        """TimeoutError on the first attempt is retried and succeeds."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=[
+                TimeoutError("timed out"),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
+    def test_connection_reset_retried_then_success(self) -> None:
+        """ConnectionResetError on the first attempt is retried."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=[
+                ConnectionResetError("reset by peer"),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
+    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 521])
+    def test_transient_http_status_is_retried(self, status: int) -> None:
+        """HTTPError 429/5xx is retried, then the next success is returned."""
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            if call_count[0] == 0:
+                call_count[0] += 1
+                raise HTTPError(
+                    "http://www.omdbapi.com/?t=Any", status, "err", {},
+                    io.BytesIO(b""),
+                )
+            return _mock_response(200, self._ok_body())
+
+        call_count = [0]
+        with patch(PATCH_TARGET, side_effect=side_effect) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
+    def test_non_raising_503_response_is_retried(self) -> None:
+        """A returned HTTP 503 response object (not HTTPError) is retried."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=[
+                _mock_response(503, b""),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
+    def test_quota_after_transient_stops_immediately(self) -> None:
+        """A quota error on the retry attempt is raised without more retries."""
+        quota_body = b'{"Response": "False", "Error": "Request limit reached!"}'
+
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            if call_count[0] == 0:
+                call_count[0] += 1
+                raise HTTPError(
+                    "http://www.omdbapi.com/?t=Any", 503, "err", {},
+                    io.BytesIO(b""),
+                )
+            raise HTTPError(
+                "http://www.omdbapi.com/?t=Any", 401, "Unauthorized", {},
+                io.BytesIO(quota_body),
+            )
+
+        call_count = [0]
+        with (
+            patch(PATCH_TARGET, side_effect=side_effect) as mock_urlopen,
+            pytest.raises(OmdbQuotaExceeded),
+        ):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert mock_urlopen.call_count == 2
+
+    def test_http_401_quota_has_no_retries(self) -> None:
+        """Quota error on HTTP 401 raises OmdbQuotaExceeded on the 1st call."""
+        body = b'{"Response": "False", "Error": "Request limit reached!"}'
+        with patch(
+            PATCH_TARGET,
+            side_effect=lambda *_a, **_kw: HTTPError(
+                "http://www.omdbapi.com/?t=Any", 401, "Unauthorized", {},
+                io.BytesIO(body),
+            ),
+        ) as mock_urlopen, pytest.raises(OmdbQuotaExceeded):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert mock_urlopen.call_count == 1
+
+    def test_invalid_api_key_has_no_retries(self) -> None:
+        """Invalid API key is not retried (only the normal exact+search chain)."""
+        body = b'{"Response": "False", "Error": "Invalid API key!"}'
+        with patch(
+            PATCH_TARGET,
+            side_effect=lambda *_a, **_kw: HTTPError(
+                "http://www.omdbapi.com/?t=Any", 401, "Unauthorized", {},
+                io.BytesIO(body),
+            ),
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result is None
+        # No retries: one exact (?t=) and one search (?s=) request.
+        assert mock_urlopen.call_count == 2
+
+    @pytest.mark.parametrize("status", [400, 404])
+    def test_client_errors_have_no_retries(self, status: int) -> None:
+        """Other 4xx responses are not retried."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=lambda *_a, **_kw: HTTPError(
+                "http://www.omdbapi.com/?t=Any", status, "client error", {},
+                io.BytesIO(b"{}"),
+            ),
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 2
+
+    def test_not_found_has_no_retries(self) -> None:
+        """An OMDB 'not found' body is not retried."""
+        with patch(
+            PATCH_TARGET,
+            return_value=_mock_response(
+                200, b'{"Response": "False", "Error": "Movie not found!"}',
+            ),
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 2  # exact + search, no per-call retries
+
+    def test_exhausted_attempts_returns_none_like_before(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """All attempts fail → None, final network error logged with traceback."""
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET, side_effect=URLError("network unreachable"),
+        ) as mock_urlopen:
+            result = _omdb_request(
+                {"apikey": self.API_KEY, "t": "Any"}, "Any",
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 3
+        retry_warnings = [
+            r for r in caplog.records
+            if r.name == self.LOGGER and "attempt" in r.getMessage().lower()
+        ]
+        assert len(retry_warnings) == 2
+        assert all(r.exc_info is None for r in retry_warnings)
+        final_errors = [
+            r for r in caplog.records
+            if r.name == self.LOGGER and "network error" in r.getMessage().lower()
+        ]
+        assert len(final_errors) == 1
+        assert final_errors[0].exc_info is not None
+
+    def test_retry_delay_bounded_and_disabled_by_zero(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Backoff is bounded by max delay; zero base disables pauses."""
+        monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 0.3)
+        monkeypatch.setattr(metadata_providers, "OMDB_RETRY_MAX_DELAY", 1.0)
+        delay1 = metadata_providers._retry_delay(1)
+        delay2 = metadata_providers._retry_delay(2)
+        delay3 = metadata_providers._retry_delay(3)
+        assert 0.3 <= delay1 <= 0.36
+        assert 0.6 <= delay2 <= 0.72
+        assert 0.8 <= delay3 <= 1.0
+
+        monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 0.0)
+        assert metadata_providers._retry_delay(1) == 0.0
 
 
 # ---------------------------------------------------------------------------

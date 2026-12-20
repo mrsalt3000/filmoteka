@@ -3840,3 +3840,31 @@
   - Cancel-тест проверяет только остановку до первого скачивания
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006
+
+## Task Report: POSTER-011 — 2026-12-20
+
+- Status: `done`
+- Summary: OMDB-клиент ретраит транзиентные сбои сети/HTTP, poster-job'ы выполняют lookup'ы в ограниченном пуле потоков.
+  - `metadata_providers.py`: константы `OMDB_REQUEST_TIMEOUT=10`, `OMDB_MAX_ATTEMPTS=3`, `OMDB_RETRY_BASE_DELAY=0.3`, `OMDB_RETRY_MAX_DELAY=1.0`; `_omdb_request` ретраит `URLError/TimeoutError/ConnectionError/OSError` и HTTP `429/5xx` с экспоненциальным бэкоффом+jitter (delay=0 при base=0, тесты без пауз); НЕ ретраит `Request limit reached!` (сразу `OmdbQuotaExceeded`), `Invalid API key!`, прочие 4xx, `Response=False`/not found, битый JSON; промежуточные попытки — WARNING без трейсбека, финальная сетевая — прежний `logger.exception`; кэш/цепочка v2 не менялись.
+  - `api/admin.py`: общий `_run_poster_job(films, db, api_key, *, max_workers=_POSTER_JOB_MAX_WORKERS=5)`; `_run_fill_missing`/`_run_refresh_all` принимают `max_workers`. Главный поток — чтение Film/связей, подготовка `_PosterLookupSpec` (CleanedTitle), запись `film.poster_url/poster_source`, `_poster_progress`, `should_stop`, `db.commit()/rollback()`. В `ThreadPoolExecutor` (`_poster_lookup_worker`) — только `omdb_search_poster_v2` с общим потокобезопасным `OmdbSearchContext` + `cache_poster` (сеть/файлы, без БД). Bounded submission (в пуле до max_workers задач), quota → `context.mark_quota_exhausted()`, новые задачи не выдаются, остаток `skipped`, `skipped_due_to_quota = max(0, quota_skipped - 1)`; cancel → `stop_event` + `shutdown(wait=False, cancel_futures=True)`, обработанное коммитится. Результат и формат прогресса совместимы (`total/updated/skipped/errors/quota_exhausted/skipped_due_to_quota`).
+- Changed files:
+  - `src/filmoteka/infrastructure/metadata_providers.py`
+  - `src/filmoteka/api/admin.py`
+  - `tests/unit/test_metadata_providers.py` (+18 unit-кейсов)
+  - `tests/integration/test_admin.py` (+7 integration, существующие quota-тесты с `max_workers=1`)
+  - `agent-tasklist.md` (POSTER-011 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 265 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_admin.py -q`: 102 passed; `test_posters.py`: 15 passed; `test_importing.py`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY из `.env`)
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет
+  - Живой прогон (temp uvicorn :8042/:8044, temp БД, temp POSTERS_DIR, mock OMDB): обрыв и HTTP 503 на 1-й попытке → ретраи успешны, постеры получены; 6 фильмов с задержкой 0.25 с → elapsed 0.55 с, max_active=5 (последовательно ≥1.5 с); refresh-all 10 фильмов — 0.61 с, max_active=5; quota 8 фильмов → completed 0.06 с, `quota_exhausted=True, skipped_due_to_quota=7`, 5 запросов к mock; cancel — выдача остановлена, частичный commit; всё временное убрано, main/dev-БД не тронуты
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - In-flight HTTP-запрос в воркере не прерывается при cancel/quota (доживает до таймаута/3 попыток); основной цикл job не ждёт его (shutdown wait=False)
+  - Cancel между результатом и `cache_poster` может записать `poster_url` без локального кэша (лечится job'ом POSTER-010)
+  - Двойная подготовка прогресса/спеков (`_build_poster_progress_entries` + specs)
+  - `http.client.HTTPException` (BadStatusLine) не ретраится; quota-JSON в нестандартных 429/5xx без HTTPError не распознаётся
+  - Тайминговые ассерты в integration-тестах wall-clock (возможен флак на загруженном CI)
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006

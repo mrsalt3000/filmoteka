@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import cast
 from urllib.error import HTTPError, URLError
@@ -20,6 +22,16 @@ from urllib.request import Request, urlopen
 logger = logging.getLogger(__name__)
 
 OMDB_API_BASE = "http://www.omdbapi.com"
+
+# HTTP request settings.  Transient failures (network errors, timeouts,
+# HTTP 429/5xx) are retried a few times with a short exponential backoff;
+# quota errors and client errors (401 invalid key, 4xx, not found) are never
+# retried.  Tests may set ``OMDB_RETRY_BASE_DELAY`` to ``0.0`` to skip sleeps
+# and/or lower ``OMDB_MAX_ATTEMPTS``.
+OMDB_REQUEST_TIMEOUT = 10
+OMDB_MAX_ATTEMPTS = 3
+OMDB_RETRY_BASE_DELAY = 0.3
+OMDB_RETRY_MAX_DELAY = 1.0
 
 
 class OmdbQuotaExceeded(Exception):  # noqa: N818
@@ -560,76 +572,137 @@ def _raise_if_quota_error(err: str, label: str) -> None:
         raise OmdbQuotaExceeded(err)
 
 
+def _is_transient_http_status(status: int) -> bool:
+    """Return ``True`` for HTTP statuses worth retrying (429, all 5xx)."""
+    return status == 429 or 500 <= status <= 599
+
+
+def _retry_delay(attempt: int) -> float:
+    """Return the backoff before the next retry after failed *attempt*.
+
+    Exponential from ``OMDB_RETRY_BASE_DELAY`` capped at
+    ``OMDB_RETRY_MAX_DELAY``, with a small jitter.  Returns ``0.0`` when the
+    base delay is zero (used by tests to disable pauses).
+    """
+    base = OMDB_RETRY_BASE_DELAY
+    if base <= 0:
+        return 0.0
+    delay = min(OMDB_RETRY_MAX_DELAY, base * (2 ** (attempt - 1)))
+    return min(OMDB_RETRY_MAX_DELAY, delay * random.uniform(1.0, 1.2))
+
+
+def _log_retry(
+    label: str,
+    attempt: int,
+    max_attempts: int,
+    reason: str,
+    delay: float,
+) -> None:
+    logger.warning(
+        "OMDB %s attempt %d/%d — transient error (%s); retrying in %.2fs",
+        label, attempt, max_attempts, reason, delay,
+    )
+
+
 def _omdb_request(
     params: dict[str, str],
     label: str,
 ) -> dict[str, object] | None:
     """Perform one OMDB request, translating errors to the public contract.
 
-    Quota exhaustion raises :class:`OmdbQuotaExceeded`; invalid API keys,
-    network errors and other failures are logged and return ``None``.
+    Transient failures (network errors/timeouts and HTTP 429/5xx) are retried
+    up to ``OMDB_MAX_ATTEMPTS`` times with a short backoff.  Quota exhaustion
+    raises :class:`OmdbQuotaExceeded` immediately (no retry); invalid API
+    keys, other 4xx responses, "not found" and other failures are logged and
+    return ``None``.
     """
-    try:
-        url = f"{OMDB_API_BASE}/?{urlencode(params)}"
-        req = Request(url, headers={"Accept": "application/json"})
-        resp = urlopen(req, timeout=10)
+    url = f"{OMDB_API_BASE}/?{urlencode(params)}"
+    req = Request(url, headers={"Accept": "application/json"})
+    max_attempts = max(1, OMDB_MAX_ATTEMPTS)
 
-        if resp.status != 200:
-            if resp.status == 401:
-                err = _extract_error_message(resp.read())
-                if err is not None:
-                    _raise_if_quota_error(err, label)
-                    if _is_invalid_api_key_error(err):
-                        logger.warning(
-                            "OMDB invalid API key for %r: %s", label, err,
-                        )
-                        return None
-            logger.warning("OMDB %s returned %s", label, resp.status)
-            return None
-
-        raw_body = resp.read().decode("utf-8")
-        parsed: object = json.loads(raw_body)
-        if not isinstance(parsed, dict):
-            logger.warning("OMDB %s returned a non-object response", label)
-            return None
-        body = cast(dict[str, object], parsed)
-
-        # OMDB returns {"Response": "False", "Error": "..."} on failure
-        if body.get("Response") == "False":
-            err = str(body.get("Error", "unknown error"))
-            _raise_if_quota_error(err, label)
-            if _is_invalid_api_key_error(err):
-                logger.warning("OMDB invalid API key for %r: %s", label, err)
-                return None
-            logger.warning("OMDB %s — %s", label, err)
-            return None
-
-        return body
-    except OmdbQuotaExceeded:
-        raise
-    except HTTPError as exc:
-        raw = b""
+    for attempt in range(1, max_attempts + 1):
+        is_last = attempt >= max_attempts
         try:
-            raw = exc.read()
-        except Exception:
-            raw = b""
-        err = _extract_error_message(raw)
-        if err is not None:
-            _raise_if_quota_error(err, label)
-            if _is_invalid_api_key_error(err):
-                logger.warning("OMDB invalid API key for %r: %s", label, err)
+            resp = urlopen(req, timeout=OMDB_REQUEST_TIMEOUT)
+
+            if resp.status != 200:
+                status = int(resp.status)
+                if status == 401:
+                    err = _extract_error_message(resp.read())
+                    if err is not None:
+                        _raise_if_quota_error(err, label)
+                        if _is_invalid_api_key_error(err):
+                            logger.warning(
+                                "OMDB invalid API key for %r: %s", label, err,
+                            )
+                            return None
+                if _is_transient_http_status(status) and not is_last:
+                    delay = _retry_delay(attempt)
+                    _log_retry(label, attempt, max_attempts, f"HTTP {status}", delay)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning("OMDB %s returned %s", label, status)
                 return None
-        logger.warning("OMDB %s returned HTTP %s", label, exc.code)
-        return None
-    except URLError:
-        logger.exception(
-            "OMDB request for %r — network error (check internet / proxy / firewall)",
-            label,
-        )
-        return None
-    except Exception:
-        logger.exception("OMDB request for %r failed", label)
-        return None
+
+            raw_body = resp.read().decode("utf-8")
+            parsed: object = json.loads(raw_body)
+            if not isinstance(parsed, dict):
+                logger.warning("OMDB %s returned a non-object response", label)
+                return None
+            body = cast(dict[str, object], parsed)
+
+            # OMDB returns {"Response": "False", "Error": "..."} on failure
+            if body.get("Response") == "False":
+                err = str(body.get("Error", "unknown error"))
+                _raise_if_quota_error(err, label)
+                if _is_invalid_api_key_error(err):
+                    logger.warning("OMDB invalid API key for %r: %s", label, err)
+                    return None
+                logger.warning("OMDB %s — %s", label, err)
+                return None
+
+            return body
+        except OmdbQuotaExceeded:
+            raise
+        except HTTPError as exc:
+            raw = b""
+            try:
+                raw = exc.read()
+            except Exception:
+                raw = b""
+            err = _extract_error_message(raw)
+            if err is not None:
+                _raise_if_quota_error(err, label)
+                if _is_invalid_api_key_error(err):
+                    logger.warning("OMDB invalid API key for %r: %s", label, err)
+                    return None
+            if _is_transient_http_status(exc.code) and not is_last:
+                delay = _retry_delay(attempt)
+                _log_retry(label, attempt, max_attempts, f"HTTP {exc.code}", delay)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            logger.warning("OMDB %s returned HTTP %s", label, exc.code)
+            return None
+        except (URLError, TimeoutError, ConnectionError, OSError) as exc:
+            if not is_last:
+                delay = _retry_delay(attempt)
+                reason = str(exc) or type(exc).__name__
+                _log_retry(label, attempt, max_attempts, reason, delay)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            logger.exception(
+                "OMDB request for %r — network error (check internet / proxy / firewall)",
+                label,
+            )
+            return None
+        except Exception:
+            logger.exception("OMDB request for %r failed", label)
+            return None
+
+    return None
 
 
 def _omdb_get(
