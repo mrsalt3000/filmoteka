@@ -3615,3 +3615,26 @@
 - Next task:
   - BUGFIX-007 — Установить postgresql-client в Docker-образ
   - Или другие задачи из backlog
+
+## Task Report: POSTER-007 — 2026-12-20
+
+- Status: `done`
+- Summary: Починено локальное окружение после переноса проекта из `/mnt/c/work/filmoteka` в `/home/mrsalt/projects/filmoteka`.
+  - Удалён «застрявший» контейнер `filmoteka-db-1` со старыми compose-метками (`/mnt/c/work/filmoteka`, пустые network settings, порт 5432 не проброшен, DNS не работал); из нового пути выполнен `docker compose up -d db`, том `filmoteka_pgdata` сохранён, данные на месте.
+  - Поднят `redis` (`docker compose up -d redis`) для readiness `/health`.
+  - `.env`: `LIBRARY_ROOT` и `DOWNLOADS_ROOT` исправлены на `/mnt/h/downloads` (убран inline-комментарий `#D:/Filmoteka`, путь существует в WSL). `.env` в `.gitignore`.
+  - Применены миграции `alembic upgrade head`: `1eacde9e15e5` → `6f7a8b9c0d1e`.
+- Changed files:
+  - `.env` (git-ignored)
+  - `agent-tasklist.md` (раздел 8 POSTER-005..007, POSTER-007 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pg_isready` — accepting connections; `ss -ltnp` — 5432 и 6379 слушаются
+  - DNS/HTTPS из контейнера: `getent hosts www.omdbapi.com` резолвит, `wget https://www.omdbapi.com/` — ok
+  - SQLAlchemy из venv `select 1` → 1; `alembic current` = `6f7a8b9c0d1e (head)`
+  - uvicorn на тестовом порту 8012: `/health/live` → 200, `/health` → 200 (database/redis/external ok); процесс остановлен
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты:
+  - Миграция `6f7a8b9c0d1e`: `postgres_using='gin'` вместо `postgresql_using='gin'` — индекс `ix_films_fts_vector` создан как btree, а не GIN (предсуществующий дефект, отдельная задача)
+- Next task:
+  - POSTER-005 — Поиск постеров в OMDB по английскому/оригинальному названию
