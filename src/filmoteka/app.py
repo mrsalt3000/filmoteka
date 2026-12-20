@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -19,6 +20,7 @@ from filmoteka.api.posters import router as posters_router
 from filmoteka.api.series import router as series_router
 from filmoteka.api.users import router as users_router
 from filmoteka.domain.access.models import User
+from filmoteka.domain.access.policy import password_policy_error
 from filmoteka.domain.access.service import hash_password
 from filmoteka.domain.tasks import (
     models as _tasks_models,  # noqa: F401 — register models for Alembic
@@ -111,9 +113,56 @@ def seed_dev_admin() -> None:
         db.close()
 
 
+def ensure_bootstrap_admin(db: Session) -> User | None:
+    """Create the first production administrator from bootstrap secrets.
+
+    Only runs when the database has no users at all. Missing or weak
+    bootstrap credentials fail startup loudly instead of leaving an
+    unusable production instance.
+    """
+    if not settings.is_production:
+        return None
+    if db.query(User).first() is not None:
+        return None
+
+    username = (settings.bootstrap_admin_username or "").strip()
+    password = settings.bootstrap_admin_password or ""
+    if not username or not password:
+        raise RuntimeError(
+            "Production database has no users. Set BOOTSTRAP_ADMIN_USERNAME "
+            "and BOOTSTRAP_ADMIN_PASSWORD_FILE to create the first administrator."
+        )
+    error = password_policy_error(password)
+    if error is not None:
+        raise RuntimeError(f"BOOTSTRAP_ADMIN_PASSWORD rejected: {error}")
+
+    user = User(
+        username=username,
+        hashed_password=hash_password(password),
+        role="admin",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    logging.getLogger("filmoteka.audit").info(
+        "bootstrap admin created",
+        extra={
+            "extra_fields": {
+                "event_type": "bootstrap_admin",
+                "actor_id": user.id,
+                "action": "create_admin",
+                "object_type": "user",
+                "object_id": user.id,
+                "result": "success",
+            }
+        },
+    )
+    return user
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Load library config and seed dev admin on startup."""
+    """Load library config and bootstrap/seed the initial administrator."""
 
     spec_path = settings.library_spec_path
     if not spec_path.is_absolute():
@@ -126,7 +175,14 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     app.state.library_config = config
 
-    seed_dev_admin()
+    if settings.is_production:
+        db = SessionLocal()
+        try:
+            ensure_bootstrap_admin(db)
+        finally:
+            db.close()
+    else:
+        seed_dev_admin()
 
     yield
 

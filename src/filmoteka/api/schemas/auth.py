@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from filmoteka.domain.access.policy import validate_password
 
 VALID_ROLES = frozenset({"user", "child"})
 VALID_AGE_GROUPS = frozenset({"0_6", "7_12", "13_17"})
@@ -14,6 +16,11 @@ class RegisterRequest(BaseModel):
     username: str = Field(min_length=2, max_length=128)
     password: str = Field(min_length=4, max_length=256)
     remember: bool = True
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password(value)
 
 
 class LoginRequest(BaseModel):
@@ -50,6 +57,11 @@ class AdminCreateUserRequest(BaseModel):
     password: str = Field(min_length=4, max_length=256)
     role: str = Field(default="user")
     age_group: str | None = None
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        return validate_password(value)
 
 
 class AdminUpdateUserRequest(BaseModel):

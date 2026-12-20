@@ -55,6 +55,7 @@ from filmoteka.api.schemas.watch import (
 )
 from filmoteka.domain.access.models import User
 from filmoteka.domain.access.service import hash_password
+from filmoteka.domain.access.sessions import revoke_all_user_sessions
 from filmoteka.domain.catalog.models import (
     Film,
     Genre,
@@ -598,7 +599,7 @@ def admin_update_user(
     current_user: User = Depends(require_role("admin")),
     db: Session = Depends(get_db),
 ) -> User:
-    """Update a user's age_group. Admin-only."""
+    """Update a user's age_group or active state. Admin-only."""
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(
@@ -614,6 +615,16 @@ def admin_update_user(
                 f"Allowed: {', '.join(sorted(VALID_AGE_GROUPS))}"
             ),
         )
+
+    if body.is_active is not None:
+        if body.is_active is False and user.id == current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot deactivate your own account",
+            )
+        user.is_active = body.is_active
+        if not body.is_active:
+            revoke_all_user_sessions(db, user.id)
 
     user.age_group = body.age_group
     db.commit()

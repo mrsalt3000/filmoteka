@@ -27,7 +27,14 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    """Check a password against its bcrypt hash."""
-    return bcrypt.checkpw(
-        password.encode("utf-8"), hashed.encode("utf-8")
-    )
+    """Check a password against its bcrypt hash.
+
+    bcrypt rejects inputs longer than 72 bytes with ``ValueError``; treat
+    them (and malformed hashes) as a failed check instead of a 500.
+    """
+    try:
+        return bcrypt.checkpw(
+            password.encode("utf-8"), hashed.encode("utf-8")
+        )
+    except (ValueError, TypeError):
+        return False

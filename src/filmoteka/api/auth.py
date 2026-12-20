@@ -38,6 +38,11 @@ from filmoteka.infrastructure.settings import settings
 router = APIRouter(prefix="/auth", tags=["auth"])
 security = HTTPBearer(auto_error=False)
 
+# Comparing against this hash for unknown usernames keeps login timing flat.
+_DUMMY_PASSWORD_HASH = (
+    "$2b$12$ul1F4LK3kTR.iVspbdLQi.q8V.rCKVyj0UsQB42.MR2qwIinxlLea"
+)
+
 
 # ---------------------------------------------------------------------------
 # Cookie helpers
@@ -315,11 +320,14 @@ def login(
     user = (
         db.query(User).filter(User.username == body.username).first()
     )
-    if (
-        user is None
-        or not user.is_active
-        or not verify_password(body.password, user.hashed_password)
-    ):
+    if user is None:
+        verify_password(body.password, _DUMMY_PASSWORD_HASH)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+        )
+    password_ok = verify_password(body.password, user.hashed_password)
+    if not user.is_active or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",

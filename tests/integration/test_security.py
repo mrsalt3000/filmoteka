@@ -198,3 +198,27 @@ class TestCsrfProtection:
             json={"username": "csrf_login", "password": "secret123"},
         )
         assert resp.status_code == 200
+
+
+class TestProductionRegistrationPolicy:
+    def test_public_registration_is_closed_in_production(
+        self, prod_client: TestClient
+    ) -> None:
+        resp = prod_client.post(
+            "/auth/register",
+            json={
+                "username": "closed_reg",
+                "password": "Long-enough-password-123",
+            },
+        )
+        assert resp.status_code == 403
+        assert "disabled" in resp.json()["detail"].lower()
+
+    def test_short_password_rejected_in_production_by_policy(
+        self, prod_client: TestClient
+    ) -> None:
+        resp = prod_client.post(
+            "/auth/register",
+            json={"username": "short_pw", "password": "short123"},
+        )
+        assert resp.status_code == 422

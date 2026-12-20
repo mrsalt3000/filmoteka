@@ -4048,3 +4048,34 @@
   `agent-tasklist.md`, `docs/progress.md`.
 - Checks: `pytest tests/integration/test_auth.py tests/integration/test_security.py tests/integration/test_media.py tests/integration/test_admin.py -q` → 187 passed; `pytest tests/unit -q` → 339 passed, 3 pre-existing errors (`test_health`, main DB schema); `ruff` и `mypy` по изменённым файлам → clean.
 - Next task: PROD-005 — парольная политика, защита логина, закрытие регистрации, bootstrap-администратор.
+
+## Task Report: PROD-005 — 2026-12-20
+
+- Status: `done`
+- Summary: парольная политика, защита логина, закрытие регистрации, bootstrap-админ.
+  - `domain/access/policy.py`: `password_policy_error` / `validate_password`
+    (min 4 dev / 15 production, max 72 байта bcrypt, пустые и частые пароли
+    отклоняются); `schemas/auth.py`: валидатор на `RegisterRequest` и
+    `AdminCreateUserRequest`.
+  - `domain/access/service.py`: `verify_password` безопасно возвращает False
+    при >72 байтах и битом хеше.
+  - `api/auth.py`: для неизвестного пользователя выполняется проверка по
+    фиктивному bcrypt-хешу; неактивный и неверный пароль дают одинаковый 401.
+  - `app.py`: `ensure_bootstrap_admin` (production, пустая БД) создаёт первого
+    админа из `BOOTSTRAP_ADMIN_USERNAME`/`BOOTSTRAP_ADMIN_PASSWORD(_FILE)`,
+    fail-fast при отсутствии/слабом пароле, пароль не попадает в текст ошибки;
+    `_lifespan` вызывает bootstrap вместо dev-сида.
+  - `api/admin.py`: `is_active` в `AdminUpdateUserRequest`; деактивация
+    отзывает все сессии пользователя и блокирует вход; самостоятельная
+    деактивация запрещена (400).
+  - Тесты: `tests/unit/test_password_policy.py`,
+    `tests/integration/test_bootstrap.py`, расширены `test_auth.py` и
+    `test_security.py`.
+- Changed files: `src/filmoteka/domain/access/policy.py`,
+  `src/filmoteka/domain/access/service.py`, `src/filmoteka/api/auth.py`,
+  `src/filmoteka/api/schemas/auth.py`, `src/filmoteka/api/admin.py`,
+  `src/filmoteka/app.py`, `tests/unit/test_password_policy.py`,
+  `tests/integration/test_bootstrap.py`, `tests/integration/test_auth.py`,
+  `tests/integration/test_security.py`, `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/unit/test_password_policy.py tests/integration/test_bootstrap.py tests/integration/test_security.py tests/integration/test_auth.py tests/integration/test_admin.py -q` → 160 passed; `ruff` и `mypy` по изменённым файлам → clean.
+- Next task: PROD-006 — rate limiting входа, регистрации и дорогих операций.

@@ -371,3 +371,40 @@ class TestServerSessions:
         assert rows
         assert all(row.token_hash != token for row in rows)
         assert all(len(row.token_hash) == 64 for row in rows)
+
+    def test_unknown_user_login_runs_dummy_password_check(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.api import auth as auth_module
+
+        calls: list[tuple[str, str]] = []
+
+        def _fake_verify(password: str, hashed: str) -> bool:
+            calls.append((password, hashed))
+            return False
+
+        monkeypatch.setattr(auth_module, "verify_password", _fake_verify)
+        resp = client.post(
+            "/auth/login",
+            json={"username": "no_such_person", "password": "some-password"},
+        )
+        assert resp.status_code == 401
+        assert calls and calls[0][1] == auth_module._DUMMY_PASSWORD_HASH
+
+    def test_unknown_and_wrong_password_have_same_error(
+        self, client: TestClient
+    ) -> None:
+        client.post(
+            "/auth/register",
+            json={"username": "enum_user", "password": "secret123"},
+        )
+        wrong = client.post(
+            "/auth/login",
+            json={"username": "enum_user", "password": "wrong"},
+        )
+        unknown = client.post(
+            "/auth/login",
+            json={"username": "missing_user", "password": "wrong"},
+        )
+        assert wrong.status_code == unknown.status_code == 401
+        assert wrong.json() == unknown.json()
