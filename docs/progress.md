@@ -4297,3 +4297,50 @@
   `docs/backup-restore.md`; реальные секреты в документацию не включены.
 - Next task: PROD-015 — staging-развёртывание на `tablet-server` для живой
   проверки, затем PROD-013 — финальная приёмка.
+
+## Task Report: PROD-015 — 2026-12-20
+
+- Status: `done`
+- Summary: staging-развёртывание и живая проверка production-стека на `tablet-server`.
+  - SSH-ключ `mrsalt@192.168.0.50` (парольный вход не используется), отдельный
+    каталог `~/filmoteka-staging`, `.env` с `COMPOSE_PROJECT_NAME=filmoteka-staging`,
+    `SITE_ADDRESS=localhost`, `HTTP_BIND/HTTPS_BIND=127.0.0.1`, порты 8080/8443,
+    секреты 444 в каталоге 755 (без sudo chown), образ `filmoteka-api:staging`
+    собран локально и перенесён по LAN вместе с `redis:7-alpine`/`caddy:2-alpine`.
+  - `migrate` применил полную цепочку миграций (включая `f1a2b3c4d5e6` и
+    `b3c4d5e6f7a8`); API/migrate non-root/read-only; runtime-роль БД; Redis с
+    паролем и internal-сетью; Caddy автоматически получил internal-сертификат
+    для localhost; все контейнеры healthy.
+  - Живой smoke (финальный образ после фиксов ревью): **67/67 PASS**.
+    Проверены: admin bootstrap/login; создание 2 пользователей и ребёнка;
+    cookie-вход без повторного пароля (новый curl-процесс с jar); два
+    одновременных запроса; HttpOnly/Secure/Max-Age атрибуты; CSRF 403 без
+    заголовка и 200 с ним; анонимный 401 на films/media/series; basename-only
+    `file_path` для пользователя и полный для админа; стрим allowed (байты
+    совпали) и 404 adult для ребёнка (film/stream/series); чужая история 403;
+    вторая сессия, список сессий, revoke → 401, logout → 401, второй
+    пользователь не затронут; Bearer PUT без CSRF → 200; 11-я ошибка входа →
+    429 + Retry-After без Set-Cookie; `/docs`/`/openapi.json` → 404, `/health`
+    → 401, `/health/live` 200; HSTS/CSP/nosniff; в логах нет паролей/токенов/
+    Cookie/Authorization/Set-Cookie; есть audit events, request_id, actor_id;
+    backup-скрипт на staging сделал dump + sha256 (проверка OK); `learning_sql`
+    отвечает 200.
+  - Исправлено по итогам staging:
+    * `docker-compose.prod.yml`: `name: ${COMPOSE_PROJECT_NAME:-filmoteka-prod}`;
+      `ALLOWED_HOSTS` включает `localhost,127.0.0.1` (иначе API healthcheck
+      400 от TrustedHost); Caddy healthcheck по `127.0.0.1:2019` (localhost
+      резолвился в IPv6 и отказывал); API healthcheck использует
+      `ProxyHandler({})` (не зависит от HTTP_PROXY).
+    * `docker/Caddyfile.prod`: log-фильтр удаляет `Authorization`, `Cookie`,
+      `Proxy-Authorization` из request и `Set-Cookie` из response;
+      убраны лишние `header_up X-Forwarded-For/Proto`.
+  - Очистка: `docker compose down -v` staging-проекта, удалены
+    `~/filmoteka-staging`, перенесённые образы, локальные staging-секреты и
+    SSH-туннель. `learning_sql_*` не тронуты (3 контейнера up, HTTP 200),
+    на планшете остались только системные 80/22 и loopback 8000/8888.
+- Changed files (commit): `docker-compose.prod.yml`, `docker/Caddyfile.prod`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `docker compose -f docker-compose.prod.yml config` → OK;
+  `caddy validate` → Valid configuration; staging `docker compose ps` → все
+  healthy; живой smoke 67/67; `learning_sql` 200 до/после.
+- Next task: PROD-013 — финальная приёмка (ревью, исправления, полный отчёт).

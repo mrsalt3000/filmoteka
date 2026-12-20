@@ -2595,7 +2595,25 @@
 
   **Verify:** по выбранному варианту.
 
-- [ ] **PROD-015** Тестовое развёртывание на `tablet-server` (192.168.0.50).
+- [x] **PROD-015** Тестовое развёртывание на `tablet-server` (192.168.0.50).
+
+  **Сделано (2026-12-20):** staging развёрнут через SSH-ключ в
+  `~/filmoteka-staging` (отдельный Compose-проект, loopback-порты
+  127.0.0.1:8080/8443, SSH-туннель, секреты 444/755 без sudo chown, образ
+  перенесён по LAN). `migrate` применил все миграции (включая новые), все
+  контейнеры healthy. Живой smoke на финальном образе с исправлениями ревью:
+  **67/67 PASS** (2 пользователя + ребёнок одновременно, cookie-вход без
+  повторного пароля, CSRF, logout/revoke, права и детские 404, 429 с
+  Retry-After, docs/health 404/401, HSTS/CSP, логи без секретов и Cookie/
+  Authorization/Set-Cookie, аудит и request_id/actor_id, backup-скрипт с
+  проверкой sha256, `learning_sql` 200 и не затронут). Найденные и исправленные
+  при staging проблемы: `name:` Compose требует интерполяции для отдельного
+  проекта; API healthcheck получал 400 от TrustedHost (добавлены
+  localhost/127.0.0.1 в ALLOWED_HOSTS); Caddy healthcheck по `localhost` падал
+  (admin слушает 127.0.0.1); Caddy access-log писал sensitive headers (добавлен
+  log-фильтр); healthcheck API обходится без HTTP_PROXY. После проверки стенд
+  погашен, staging-каталог/образы/секреты/туннель удалены, `learning_sql` жив.
+  См. docs/progress.md.
 
   **Основание (2026-12-20):** пользователь предоставил тестовый сервер
   `tablet-server` (Ubuntu 26.04, 14 ГБ RAM, Docker 29.1.3 + Compose 2.40.3,
