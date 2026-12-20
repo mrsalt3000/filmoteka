@@ -2300,7 +2300,15 @@
 
   **Verify:** сверка плана с памяткой и текущим кодом (auth, compose, Caddy, backup).
 
-- [ ] **PROD-002** Production-конфигурация и fail-fast валидация секретов/режимов.
+- [x] **PROD-002** Production-конфигурация и fail-fast валидация секретов/режимов.
+
+  **Сделано (2026-12-20):** `Settings` получил `ENVIRONMENT`, `ALLOWED_HOSTS`,
+  effective-флаги (docs, регистрация, auth контента, CSRF, rate limit, secure
+  cookie, парольный минимум 15 в production), TTL сессий, лимиты, пул БД,
+  конкурентность jobs, сроки LLM и загрузку `*_FILE` секретов; production-валидатор
+  отклоняет короткий/placeholder `SECRET_KEY`, `*` в `ALLOWED_HOSTS`, дефолтный
+  пароль БД и Redis без пароля; dev-сид админа отключён в production; + unit-тесты
+  и `.env.example`. См. docs/progress.md.
 
   **Scope:** `infrastructure/settings.py` (environment, allowed_hosts, session/cookie/
   CSRF/rate-limit/password/настройки, чтение `*_FILE` секретов), production-валидатор

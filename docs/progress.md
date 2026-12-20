@@ -3962,3 +3962,25 @@
   - Опциональный короткий connect-таймаут/предохранитель при серии ошибок CDN не делался
 - Next task:
   - Открытых задач в тасклисте нет; постеры для оставшихся фильмов ждут сброса квоты OMDB / нового ключа / альтернативного источника
+
+## Task Report: PROD-002 — 2026-12-20
+
+- Status: `done`
+- Summary: production-конфигурация и fail-fast валидация секретов/режимов.
+  - `infrastructure/settings.py`: `ENVIRONMENT` (development/test/production),
+    `ALLOWED_HOSTS`, effective-флаги (docs, allow_registration, require_auth_for_content,
+    csrf, rate_limit, cookie secure, password_min_length >= 15 в production), TTL
+    сессий пользователя/админа, rate-limit лимиты, пул БД, `MAX_CONCURRENT_JOBS`,
+    `LLM_TIMEOUT_SECONDS`, bootstrap admin, загрузка `DATABASE_URL_FILE` /
+    `REDIS_URL_FILE` / `SECRET_KEY_FILE` / `OMDB_API_KEY_FILE` /
+    `DEEPSEEK_API_KEY_FILE` / `BOOTSTRAP_ADMIN_PASSWORD_FILE`; production-валидатор
+    отклоняет placeholder/короткий SECRET_KEY, wildcard/URL в ALLOWED_HOSTS,
+    дефолтный пароль БД и Redis без пароля.
+  - `app.py`: `seed_dev_admin()` не выполняется в production.
+  - `.env.example`: новые переменные; `tests/unit/test_settings.py`: 13 тестов
+    (dev/prod, fail-fast, secret-files, TTL, seed guard).
+- Changed files: `src/filmoteka/infrastructure/settings.py`, `src/filmoteka/app.py`,
+  `.env.example`, `tests/unit/test_settings.py`, `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/unit/test_settings.py tests/unit/test_smoke.py -q` → 25 passed;
+  `ruff check` по изменённым файлам → clean; `mypy settings.py` → clean.
+- Next task: PROD-003 — серверные сессии, постоянный вход по cookie, отзыв сессий.

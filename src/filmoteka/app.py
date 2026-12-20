@@ -85,7 +85,10 @@ def seed_dev_admin() -> None:
     """Create default admin user ``mrsalt3000`` / ``dev`` if not present.
 
     Intended for local development — idempotent, safe to call on every startup.
+    Never runs in production: the dev password must not exist on a public host.
     """
+    if settings.is_production:
+        return
     db = SessionLocal()
     try:
         existing = db.query(User).filter(User.username == "mrsalt3000").first()
