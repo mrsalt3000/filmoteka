@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, Float, ForeignKey, Integer
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, text
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -18,6 +18,15 @@ if TYPE_CHECKING:
 
 class WatchEvent(Base):
     __tablename__ = "watch_events"
+    __table_args__ = (
+        Index(
+            "uq_watch_events_active_user_media",
+            "user_id",
+            "media_file_id",
+            unique=True,
+            postgresql_where=text("finished = false"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     media_file_id: Mapped[int] = mapped_column(

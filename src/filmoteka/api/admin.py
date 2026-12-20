@@ -124,6 +124,8 @@ router = APIRouter(
 
 # Test-addressable session factory for background jobs.
 _background_session_factory = SessionLocal
+# Serialises check-and-start of singleton background jobs (scan/transcode).
+_job_start_lock = threading.Lock()
 
 
 @router.get("/health")
@@ -221,10 +223,11 @@ def cancel_job(
 
     # Release scan guard if cancelling a scan job
     global _active_scan_job_id, _active_transcode_job_id  # noqa: PLW0603
-    if job_id == _active_scan_job_id:
-        _active_scan_job_id = None
-    if job_id == _active_transcode_job_id:
-        _active_transcode_job_id = None
+    with _job_start_lock:
+        if job_id == _active_scan_job_id:
+            _active_scan_job_id = None
+        if job_id == _active_transcode_job_id:
+            _active_transcode_job_id = None
 
     return {"status": "ok", "id": job.id, "job_status": job.status}
 
@@ -667,15 +670,6 @@ def import_scan(
     """
     global _active_scan_job_id  # noqa: PLW0603
 
-    # Guard against concurrent scans
-    if _active_scan_job_id is not None:
-        existing = db.get(BackgroundJob, _active_scan_job_id)
-        if existing is not None and existing.status == "running":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A scan is already in progress",
-            )
-
     progress = ImportProgress()
     job_id_box: list[int] = []
 
@@ -686,12 +680,22 @@ def import_scan(
         with _scan_progress_lock:
             _scan_progress[job_id] = progress
 
-    run_background_job(
-        "import_scan", _run_import_job, config, progress, job_id_box,
-        session_factory=_background_session_factory,
-        on_job_created=_register_scan_progress,
-    )
-    job_id = job_id_box[0] if job_id_box else _active_scan_job_id
+    with _job_start_lock:
+        # Guard against concurrent scans (check-and-start is atomic).
+        if _active_scan_job_id is not None:
+            existing = db.get(BackgroundJob, _active_scan_job_id)
+            if existing is not None and existing.status in ("pending", "running"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A scan is already in progress",
+                )
+
+        run_background_job(
+            "import_scan", _run_import_job, config, progress, job_id_box,
+            session_factory=_background_session_factory,
+            on_job_created=_register_scan_progress,
+        )
+        job_id = job_id_box[0] if job_id_box else _active_scan_job_id
     return {"job_id": job_id, "status": "pending", "type": "import_scan"}
 
 
@@ -719,8 +723,9 @@ def _run_import_job(
             )
         return report.to_dict()
     finally:
-        if _active_scan_job_id == job_id:
-            _active_scan_job_id = None
+        with _job_start_lock:
+            if _active_scan_job_id == job_id:
+                _active_scan_job_id = None
         db.close()
 
 
@@ -962,7 +967,8 @@ def poster_fill_missing(
         session_factory=_background_session_factory,
     )
     global _active_poster_job_id
-    _active_poster_job_id = job.id
+    with _job_start_lock:
+        _active_poster_job_id = job.id
     with _poster_lock:
         _poster_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "poster_fill_missing"}
@@ -1381,7 +1387,8 @@ def poster_refresh_all(
         session_factory=_background_session_factory,
     )
     global _active_poster_job_id
-    _active_poster_job_id = job.id
+    with _job_start_lock:
+        _active_poster_job_id = job.id
     with _poster_lock:
         _poster_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "poster_refresh_all"}
@@ -1638,7 +1645,8 @@ def deepseek_enrich(
         session_factory=_background_session_factory,
     )
     global _active_enrich_job_id
-    _active_enrich_job_id = job.id
+    with _job_start_lock:
+        _active_enrich_job_id = job.id
     with _deepseek_lock:
         _deepseek_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "deepseek_enrich"}
@@ -1667,7 +1675,8 @@ def deepseek_enrich_all(
         session_factory=_background_session_factory,
     )
     global _active_enrich_job_id
-    _active_enrich_job_id = job.id
+    with _job_start_lock:
+        _active_enrich_job_id = job.id
     with _deepseek_lock:
         _deepseek_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "deepseek_enrich_all"}
@@ -1882,7 +1891,8 @@ def alias_generate(
         "alias_generate", _run_alias_generate, False,
         session_factory=_background_session_factory,
     )
-    _active_alias_job_id = job.id
+    with _job_start_lock:
+        _active_alias_job_id = job.id
     with _alias_lock:
         _alias_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "alias_generate"}
@@ -1915,7 +1925,8 @@ def alias_generate_all(
         "alias_generate_all", _run_alias_generate, True,
         session_factory=_background_session_factory,
     )
-    _active_alias_job_id = job.id
+    with _job_start_lock:
+        _active_alias_job_id = job.id
     with _alias_lock:
         _alias_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "alias_generate_all"}
@@ -2418,20 +2429,21 @@ def transcode_media_audio(
     """
     global _active_transcode_job_id  # noqa: PLW0603
 
-    # Guard against concurrent transcodes
-    if _active_transcode_job_id is not None:
-        existing = db.get(BackgroundJob, _active_transcode_job_id)
-        if existing is not None and existing.status == "running":
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="A transcode job is already in progress",
-            )
+    with _job_start_lock:
+        # Guard against concurrent transcodes (check-and-start is atomic).
+        if _active_transcode_job_id is not None:
+            existing = db.get(BackgroundJob, _active_transcode_job_id)
+            if existing is not None and existing.status in ("pending", "running"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A transcode job is already in progress",
+                )
 
-    job = run_background_job(
-        "transcode_audio", _run_transcode_audio,
-        session_factory=_background_session_factory,
-    )
-    _active_transcode_job_id = job.id
+        job = run_background_job(
+            "transcode_audio", _run_transcode_audio,
+            session_factory=_background_session_factory,
+        )
+        _active_transcode_job_id = job.id
     with _transcode_lock:
         _transcode_progress.clear()
     return {"job_id": job.id, "status": "pending", "type": "transcode_audio"}

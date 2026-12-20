@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from sqlalchemy import false as sa_false
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from filmoteka.api.auth import _get_current_user, require_content_user
@@ -514,7 +515,30 @@ def start_watch(
         incognito=current_user.incognito,
     )
     db.add(event)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another concurrent request created the active event first
+        # (unique partial index on unfinished events); return that one.
+        db.rollback()
+        existing = (
+            db.query(WatchEvent)
+            .filter(
+                WatchEvent.media_file_id == media_id,
+                WatchEvent.user_id == current_user.id,
+                WatchEvent.finished == False,  # noqa: E712
+            )
+            .first()
+        )
+        if existing is None:
+            raise
+        return WatchStartResponse(
+            watch_event_id=existing.id,
+            media_file_id=existing.media_file_id,
+            started_at=existing.started_at,
+            last_position=existing.last_position,
+            finished=existing.finished,
+        )
     db.refresh(event)
 
     return WatchStartResponse(

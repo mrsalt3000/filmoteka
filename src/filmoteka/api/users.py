@@ -349,7 +349,7 @@ def _llm_mood_recommendations(
         data=payload,
         headers=headers,
     )
-    resp = urlopen(req, timeout=15)
+    resp = urlopen(req, timeout=settings.llm_timeout_seconds)
     body: dict = _json.loads(resp.read().decode())
     content: str = body["choices"][0]["message"]["content"]
 

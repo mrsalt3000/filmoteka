@@ -4139,3 +4139,37 @@
   `agent-tasklist.md`, `docs/progress.md`.
 - Checks: `pytest tests/integration/test_content_access.py tests/integration/test_posters.py -q` → 28 passed; `pytest tests/integration/test_media.py tests/integration/test_users.py tests/integration/test_catalog.py -q` → 159 passed, 11 pre-existing FTS-search падений в `test_catalog.py`; `ruff` и `mypy` по новым/изменённым файлам → clean.
 - Next task: PROD-008 — многопользовательская конкурентность: пул БД, watch events, задачи.
+
+## Task Report: PROD-008 — 2026-12-20
+
+- Status: `done`
+- Summary: многопользовательская конкурентность БД и фоновых задач.
+  - `infrastructure/database.py`: `create_engine` с `pool_size`, `max_overflow`,
+    `pool_pre_ping`, `pool_recycle` из `Settings`.
+  - `domain/watching/models.py` + миграция `b3c4d5e6f7a8`: уникальный частичный
+    индекс на незавершённые `watch_events(user_id, media_file_id)`; миграция
+    предварительно помечает дубли finished=true.
+  - `api/media.py::start_watch`: при `IntegrityError` откатывается и возвращает
+    уже созданное активное событие (без 500 и дубля).
+  - `domain/tasks/worker.py`: `get_job_semaphore()` по `max_concurrent_jobs`;
+    поток ждёт слот до открытия DB-сессии, статус остаётся pending; слот
+    освобождается в finally.
+  - `api/admin.py`: `_job_start_lock` вокруг проверки+запуска scan/transcode,
+    очистки active-id при cancel/finish и назначения active-id для
+    poster/enrich/alias.
+  - `api/users.py`: таймаут LLM-запроса из `settings.llm_timeout_seconds`.
+  - Тесты: `tests/unit/test_worker_concurrency.py` (семафор и реальный
+    параллельный запуск двух fake-джоб: max_active=1, вторая pending→completed);
+    `tests/integration/test_watch_concurrency.py` (два потока `start_watch`
+    дают один active event; уникальный индекс блокирует дубль active, но
+    разрешает несколько finished).
+- Changed files: `src/filmoteka/infrastructure/database.py`,
+  `src/filmoteka/domain/watching/models.py`,
+  `migrations/versions/b3c4d5e6f7a8_add_active_watch_unique_index.py`,
+  `src/filmoteka/domain/tasks/worker.py`, `src/filmoteka/api/admin.py`,
+  `src/filmoteka/api/media.py`, `src/filmoteka/api/users.py`,
+  `tests/unit/test_worker_concurrency.py`,
+  `tests/integration/test_watch_concurrency.py`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/unit/test_worker_concurrency.py tests/integration/test_watch_concurrency.py -q` → 4 passed; `pytest tests/integration/test_admin.py tests/integration/test_media.py -q` → 150 passed; `ruff` по изменённым файлам → clean; `mypy` worker/database/watching → только pre-existing ошибки типизации `session_factory` в worker.
+- Next task: PROD-009 — production Compose, hardening образов и Caddy HTTPS (агент уже работает).

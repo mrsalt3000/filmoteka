@@ -2442,7 +2442,18 @@
 
   **Verify:** integration-тесты на production-режим и child-профиль; live smoke.
 
-- [ ] **PROD-008** Многопользовательская конкурентность: пул БД, watch events, задачи.
+- [x] **PROD-008** Многопользовательская конкурентность: пул БД, watch events, задачи.
+
+  **Сделано (2026-12-20):** `database.py` — пул SQLAlchemy (`pool_size`,
+  `max_overflow`, `pool_pre_ping`, `pool_recycle` из настроек); миграция
+  `b3c4d5e6f7a8` — дедупликация активных `watch_events` и уникальный частичный
+  индекс `(user_id, media_file_id) WHERE finished = false`; `start_watch` ловит
+  `IntegrityError` и возвращает уже созданное активное событие; `worker.py` —
+  семафор `MAX_CONCURRENT_JOBS` (джобы ждут слот в статусе pending, без
+  удержания DB-сессии); `admin.py` — `_job_start_lock` вокруг check-and-start
+  scan/transcode, очистки active-id и назначений для poster/enrich/alias;
+  `users.py` — таймаут LLM из `settings.llm_timeout_seconds`; + unit-тесты
+  семафора и integration-тесты гонки `start_watch`/индекса. См. docs/progress.md.
 
   **Scope:** настройки пула SQLAlchemy (`pool_size`, `max_overflow`, `pool_pre_ping`,
   `pool_recycle`); миграция уникального частичного индекса активных `watch_events`

@@ -15,6 +15,22 @@ from filmoteka.domain.tasks.models import (
     BackgroundJob,
 )
 from filmoteka.infrastructure.database import SessionLocal
+from filmoteka.infrastructure.settings import settings
+
+_job_semaphore_lock = threading.Lock()
+_job_semaphore: threading.BoundedSemaphore | None = None
+_job_semaphore_limit: int | None = None
+
+
+def get_job_semaphore() -> threading.BoundedSemaphore:
+    """Return the process-wide semaphore limiting concurrent background jobs."""
+    global _job_semaphore, _job_semaphore_limit  # noqa: PLW0603
+    limit = max(1, settings.max_concurrent_jobs)
+    with _job_semaphore_lock:
+        if _job_semaphore is None or _job_semaphore_limit != limit:
+            _job_semaphore = threading.BoundedSemaphore(limit)
+            _job_semaphore_limit = limit
+        return _job_semaphore
 
 
 def should_stop(
@@ -76,9 +92,12 @@ def run_background_job(
         on_job_created(job_id)
 
     def _run() -> None:
-        job_db = session_factory()
+        semaphore = get_job_semaphore()
+        semaphore.acquire()
+        job_db = None
         try:
-            # Mark as running
+            job_db = session_factory()
+            # Mark as running only once a concurrency slot is acquired.
             j = job_db.get(BackgroundJob, job_id)
             if j is not None:
                 j.status = JOB_RUNNING
@@ -101,15 +120,18 @@ def run_background_job(
                     j.result = result
                     job_db.commit()
         except Exception as exc:
-            job_db.rollback()
-            j = job_db.get(BackgroundJob, job_id)
-            if j is not None and not j.cancel_requested:
-                j.status = JOB_FAILED
-                j.completed_at = datetime.now()
-                j.error = str(exc)
-                job_db.commit()
+            if job_db is not None:
+                job_db.rollback()
+                j = job_db.get(BackgroundJob, job_id)
+                if j is not None and not j.cancel_requested:
+                    j.status = JOB_FAILED
+                    j.completed_at = datetime.now()
+                    j.error = str(exc)
+                    job_db.commit()
         finally:
-            job_db.close()
+            if job_db is not None:
+                job_db.close()
+            semaphore.release()
 
     threading.Thread(target=_run, daemon=True).start()
     return job
