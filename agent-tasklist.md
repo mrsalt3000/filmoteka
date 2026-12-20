@@ -2498,7 +2498,19 @@
   **Verify:** `docker compose config`; сборка образа (если доступна); проверка Caddy
   конфигурации; live smoke на временном проекте.
 
-- [ ] **PROD-010** Production backup/restore и проверка восстановления.
+- [x] **PROD-010** Production backup/restore и проверка восстановления.
+
+  **Сделано (2026-12-20):** `scripts/prod-backup.sh` (pg_dump plain через
+  compose/docker/local runner, gzip, sha256, атомарная запись, flock,
+  GFS-ротация 7/4/3, `BACKUP_REMOTE_CMD`, опциональный media manifest +
+  `BACKUP_MEDIA_REMOTE_CMD`, чтение паролей из env/`*_FILE`, без вывода
+  секретов); `scripts/prod-restore.sh` (проверка checksum/gzip до БД, явная
+  целевая БД, `--create-db --owner`, защита основной БД `--force`, подтверждение
+  `--yes`, пост-проверка, предупреждение о грантах runtime-роли); обновлён
+  `docs/backup-restore.md` (расписание cron/systemd, hooks, медиа, restore,
+  promotion; упоминания несуществующего worker в prod исправлены на api).
+  Живой тест: dump временной БД → restore в новую БД → marker `backup-ok`;
+  битый sha256 отклонён. См. docs/progress.md.
 
   **Scope:** `scripts/prod-backup.sh` (pg_dump, gzip, sha256, retention 7/4/3,
   опциональный off-host hook, манифест/опция медиа), `scripts/prod-restore.sh`

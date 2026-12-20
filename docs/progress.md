@@ -4246,3 +4246,32 @@
   `caddy validate` для Caddyfile.prod → Valid configuration; `bash -n`/`sh -n`
   всех скриптов → OK. Полный запуск образа и TLS проверяются в PROD-015.
 - Next task: PROD-010 — production backup/restore (агент завершил, проверить и закоммитить).
+
+## Task Report: PROD-010 — 2026-12-20
+
+- Status: `done`
+- Summary: production backup/restore скрипты и проверка восстановления.
+  - `scripts/prod-backup.sh`: pg_dump `--no-owner --no-acl --format=plain`
+    через `compose|docker|local` или `PG_DUMP_CMD`, gzip + `sha256sum`,
+    атомарные временные файлы, `flock`, GFS-ротация daily/weekly/monthly
+    (7/4/3 по умолчанию, последний бэкап всегда хранится), `BACKUP_REMOTE_CMD`
+    hook (ошибка hook сохраняет локальный файл и не ротирует), опциональный
+    `BACKUP_MEDIA_SRC` + manifest + `BACKUP_MEDIA_REMOTE_CMD`; секреты из
+    env/`DB_PASSWORD_FILE`/`DATABASE_URL_FILE`, без печати и без паролей в argv.
+  - `scripts/prod-restore.sh`: проверка расширения/gzip/sha256 до обращения к
+    БД, явная целевая БД, `--create-db --owner` (отказ если существует),
+    защита основной БД (нужны `--force` + подтверждение), `--yes`, вывод
+    таблиц и `users` после восстановления, предупреждение о грантах
+    `filmoteka_app` после `--no-acl` дампа.
+  - `docs/backup-restore.md`: production-раздел (переменные, hooks, медиа,
+    консистентность, cron/systemd timer, restore, promotion); старые admin API
+    endpoints помечены как dev/ad-hoc; убраны ссылки на несуществующий worker
+    в prod (заменены на api).
+- Changed files (commit): `scripts/prod-backup.sh`, `scripts/prod-restore.sh`,
+  `docs/backup-restore.md`, `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `bash -n` обоих скриптов → OK; живой прогон на `filmoteka-db-1`:
+  создана временная БД с таблицей marker → `prod-backup.sh` (RUNNER=docker) →
+  dump 598 bytes + sha256 → `prod-restore.sh --create-db --owner filmoteka --yes`
+  в новую БД → `SELECT val` = `backup-ok`; подмена sha256 → restore отклонил;
+  временные БД/файлы удалены.
+- Next task: PROD-012 — runbook развёртывания и внешняя приёмка.
