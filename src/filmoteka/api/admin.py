@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import false as sa_false
 from sqlalchemy import func as sa_func
 from sqlalchemy import select
@@ -94,11 +94,33 @@ from filmoteka.infrastructure.poster_cache import (
     cache_poster_result,
     poster_path,
 )
+from filmoteka.infrastructure.rate_limit import enforce_rate_limit
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+_ADMIN_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _admin_mutation_rate_limit(
+    request: Request,
+    current_user: User = Depends(require_role("admin")),
+) -> None:
+    """Limit costly admin mutations per administrator account."""
+    if request.method.upper() in _ADMIN_UNSAFE_METHODS:
+        enforce_rate_limit(
+            "admin_mutation",
+            str(current_user.id),
+            limit=settings.rate_limit_admin_per_user,
+            window_seconds=settings.rate_limit_admin_window_seconds,
+        )
+
+
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    dependencies=[Depends(_admin_mutation_rate_limit)],
+)
 
 # Test-addressable session factory for background jobs.
 _background_session_factory = SessionLocal

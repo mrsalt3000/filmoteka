@@ -33,6 +33,7 @@ from filmoteka.domain.catalog.models import (
 )
 from filmoteka.domain.watching.models import WatchEvent
 from filmoteka.infrastructure.database import get_db
+from filmoteka.infrastructure.rate_limit import enforce_rate_limit
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
@@ -262,6 +263,12 @@ def recommend_by_mood(
     2. Local LLM (when ``LLM_API_URL`` is set, e.g. Ollama).
     3. Keyword-based mood→genre fallback.
     """
+    enforce_rate_limit(
+        "mood",
+        str(current_user.id),
+        limit=settings.rate_limit_mood_per_user,
+        window_seconds=settings.rate_limit_mood_window_seconds,
+    )
     # Priority 1 — DeepSeek
     if settings.deepseek_api_key:
         try:

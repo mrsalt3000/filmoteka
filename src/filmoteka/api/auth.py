@@ -33,6 +33,7 @@ from filmoteka.domain.access.sessions import (
     utcnow,
 )
 from filmoteka.infrastructure.database import get_db
+from filmoteka.infrastructure.rate_limit import enforce_rate_limit, reset_rate_limit
 from filmoteka.infrastructure.settings import settings
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -289,6 +290,14 @@ def register(
             detail="Registration is disabled",
         )
 
+    ip = _client_ip(request) or "unknown"
+    enforce_rate_limit(
+        "register_ip",
+        ip,
+        limit=settings.rate_limit_register_per_ip,
+        window_seconds=settings.rate_limit_register_window_seconds,
+    )
+
     existing = (
         db.query(User).filter(User.username == body.username).first()
     )
@@ -317,6 +326,21 @@ def login(
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     """Authenticate and create a server-side session."""
+    ip = _client_ip(request) or "unknown"
+    username_key = f"{ip}|{body.username.strip().lower()}"
+    enforce_rate_limit(
+        "login_ip",
+        ip,
+        limit=settings.rate_limit_login_per_ip,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
+    enforce_rate_limit(
+        "login_user",
+        username_key,
+        limit=settings.rate_limit_login_per_user,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
+
     user = (
         db.query(User).filter(User.username == body.username).first()
     )
@@ -333,6 +357,7 @@ def login(
             detail="Invalid username or password",
         )
 
+    reset_rate_limit("login_user", username_key)
     return _issue_session(db, user, request, response, remember=body.remember)
 
 

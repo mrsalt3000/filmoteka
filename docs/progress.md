@@ -4079,3 +4079,32 @@
   `tests/integration/test_security.py`, `agent-tasklist.md`, `docs/progress.md`.
 - Checks: `pytest tests/unit/test_password_policy.py tests/integration/test_bootstrap.py tests/integration/test_security.py tests/integration/test_auth.py tests/integration/test_admin.py -q` → 160 passed; `ruff` и `mypy` по изменённым файлам → clean.
 - Next task: PROD-006 — rate limiting входа, регистрации и дорогих операций.
+
+## Task Report: PROD-006 — 2026-12-20
+
+- Status: `done`
+- Summary: Redis rate limiting с fallback.
+  - `infrastructure/rate_limit.py`: `RateLimiter` fixed-window (Redis pipeline
+    `INCR/EXPIRE`, `TTL` для `Retry-After`; при ошибке Redis/сети — in-memory
+    fallback с ограничением размера словаря; `clear` удаляет bucket-ключи),
+    `enforce_rate_limit` (429 + `Retry-After`), `reset_rate_limit`.
+  - `api/auth.py`: login ограничивается по IP и по `IP+username`
+    (`rate_limit_login_per_ip/per_user`), успешный вход сбрасывает user-ключ;
+    register — по IP (`rate_limit_register_per_ip`).
+  - `api/users.py`: mood-рекомендации ограничены per user
+    (`rate_limit_mood_per_user`, окно `rate_limit_mood_window_seconds`).
+  - `api/admin.py`: router-dependency `_admin_mutation_rate_limit` считает
+    только POST/PUT/PATCH/DELETE, GET-поллинг не расходует лимит.
+  - В production `rate_limit_enabled_effective` всегда True; в dev по умолчанию
+    выключено, интеграционные тесты включают явно.
+  - Тесты: `tests/unit/test_rate_limit.py` (8 тестов: окно, изоляция ключей,
+    clear, fallback при недоступном Redis, fake Redis pipeline);
+    `tests/integration/test_rate_limit.py` (login 429 и сброс, register,
+    admin-мутация, mood). Живой прогон против локального Redis: 1st allowed,
+    2nd blocked retry_after=35, after clear allowed.
+- Changed files: `src/filmoteka/infrastructure/rate_limit.py`,
+  `src/filmoteka/api/auth.py`, `src/filmoteka/api/users.py`,
+  `src/filmoteka/api/admin.py`, `tests/unit/test_rate_limit.py`,
+  `tests/integration/test_rate_limit.py`, `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/integration/test_rate_limit.py tests/integration/test_auth.py tests/integration/test_admin.py tests/unit/test_rate_limit.py -q` → 144 passed; `ruff` по изменённым файлам → clean; `mypy rate_limit/auth` → clean (в `users.py` только pre-existing mypy-ошибки); живой Redis-прогон — OK.
+- Next task: PROD-007 — авторизация контента и детские ограничения на всех маршрутах.

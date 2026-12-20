@@ -2395,7 +2395,16 @@
 
   **Verify:** unit + integration auth; проверка старта с production settings.
 
-- [ ] **PROD-006** Rate limiting входа, регистрации и дорогих операций.
+- [x] **PROD-006** Rate limiting входа, регистрации и дорогих операций.
+
+  **Сделано (2026-12-20):** `infrastructure/rate_limit.py`: fixed-window
+  `RateLimiter` (Redis `INCR/EXPIRE` + `TTL`, fallback в память при недоступности
+  Redis, `clear` после успешного входа, `enforce_rate_limit` → 429 + `Retry-After`);
+  лимиты подключены: login (per IP+username и per IP, успешный вход сбрасывает
+  user-счётчик), register per IP, mood-рекомендации per user, все admin-мутации
+  per admin (router dependency, GET-поллинг не считается); в production включены
+  принудительно; + unit-тесты (memory/Redis fallback/fake Redis/window/clear) и
+  integration-тесты 429. См. docs/progress.md.
 
   **Scope:** Redis-лимитер (fixed window, INCR/EXPIRE, ключ по IP/пользователю/операции,
   `429` + `Retry-After`) с in-memory fallback при недоступности Redis; включение в
