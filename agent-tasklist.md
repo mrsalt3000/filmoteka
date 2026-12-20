@@ -2074,7 +2074,9 @@
   **Verify:** `pytest tests/unit tests/integration -q` (сверка с pre-existing);
   живой прогон на временной БД с мок-сервером/подменённым OMDB; ruff/mypy.
 
-- [ ] **POSTER-010** Дозагрузка локального кэша постеров по сохранённым `poster_url`.
+- [x] **POSTER-010** Дозагрузка локального кэша постеров по сохранённым `poster_url`.
+
+  **Сделано (2026-12-20):** `POST /admin/posters/cache-local` + job `poster_cache_local` (только фильмы с `poster_url` без локального файла, `checked/cached/failed/already_cached`, cancel через `should_stop`), кнопка «Cache posters locally» в админке; +8 integration-тестов. См. docs/progress.md.
 
   **Основание:** из 312 фильмов с найденным `poster_url` локально
   закэшировано 197 (`media/posters`), у 115 файла нет — скачивание

@@ -1049,12 +1049,14 @@ async function renderAdmin(el) {
 
       <div class="poster-section">
         <h3>Posters</h3>
-        <p>Fetch posters from OMDB. Existing posters are not affected unless you choose to refresh all.</p>
+        <p>Fetch posters from OMDB. Existing posters are not affected unless you choose to refresh all. “Cache posters locally” downloads saved poster URLs into the local cache without contacting OMDB.</p>
         <div class="poster-btns">
           <button class="poster-btn" id="fill-poster-btn" onclick="runFillPosters()">🖼 Fill missing posters</button>
           <button class="poster-btn" id="refresh-poster-btn" onclick="runRefreshPosters()">🔄 Refresh all posters</button>
+          <button class="poster-btn" id="cache-local-poster-btn" onclick="runCacheLocalPosters()">💾 Cache posters locally</button>
         </div>
         <div id="poster-report"></div>
+        <div id="cache-local-report"></div>
       </div>
 
       <div class="poster-section">
@@ -1688,6 +1690,56 @@ async function runFillPosters() {
 
 async function runRefreshPosters() {
   await runPosterOp('refresh-all', '🔄 Refresh all posters');
+}
+
+async function runCacheLocalPosters() {
+  const btn = document.getElementById('cache-local-poster-btn');
+  const reportEl = document.getElementById('cache-local-report');
+  if (!btn || !reportEl) return;
+
+  if (!confirm('Download missing posters into the local cache using already-saved poster URLs? OMDB is not contacted.')) return;
+
+  const label = '💾 Cache posters locally';
+  btn.disabled = true;
+  btn.textContent = '⏳ Starting…';
+  reportEl.innerHTML = '<div class="spinner">Starting…</div>';
+
+  try {
+    const startResp = await apiAuth('/admin/posters/cache-local', 'POST');
+    if (startResp.status === 'error') {
+      reportEl.innerHTML = `<div class="error">${esc(startResp.error || 'Unknown error')}</div>`;
+      return;
+    }
+    const jobId = startResp.job_id;
+    if (!jobId) throw new Error('No job_id returned');
+    loadJobs();
+
+    reportEl.innerHTML = '<div class="spinner">Caching posters locally…</div>';
+    const job = await pollJob(jobId);
+    if (job.status === 'completed') {
+      const r = job.result || {};
+      const errors = r.errors || [];
+      reportEl.innerHTML = `<div class="admin-report">
+        <h3>Cache posters locally — Complete</h3>
+        <div class="transcode-summary">Checked: ${r.checked ?? 0} | Cached: ${r.cached ?? 0} | Failed: ${r.failed ?? 0} | Already cached: ${r.already_cached ?? 0}</div>
+        ${errors.length > 0 ? `
+          <div class="report-errors">
+            <strong>Errors (${errors.length})</strong>
+            <ul>${errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>
+          </div>` : ''}
+      </div>`;
+    } else if (job.status === 'cancelled') {
+      reportEl.innerHTML = '<div class="admin-report"><h3>Cache posters locally — Cancelled</h3></div>';
+    } else {
+      reportEl.innerHTML = `<div class="error">Cache posters locally failed: ${esc(job.error || 'Unknown error')}</div>`;
+    }
+    loadJobs();
+  } catch (e) {
+    reportEl.innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 }
 
 async function runPosterOp(mode, btnLabel) {

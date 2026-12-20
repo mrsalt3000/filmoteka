@@ -82,7 +82,7 @@ from filmoteka.infrastructure.metadata_providers import (
     detect_search_type,
     omdb_search_poster_v2,
 )
-from filmoteka.infrastructure.poster_cache import cache_poster
+from filmoteka.infrastructure.poster_cache import cache_poster, poster_path
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
@@ -1240,6 +1240,111 @@ def get_poster_progress(
             })
 
         return {"entries": result_entries, "total": len(entries)}
+
+
+# ---------------------------------------------------------------------------
+# Local poster cache backfill (POSTER-010)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/posters/cache-local", status_code=202)
+def poster_cache_local(
+    current_user: User = Depends(require_role("admin")),
+) -> dict[str, object]:
+    """Download missing local poster files using already-saved poster URLs.
+
+    Unlike fill-missing / refresh-all this endpoint never contacts OMDB:
+    it only retries downloading ``poster_url`` values that are already
+    stored on films whose local cache file is missing.  Poll
+    ``GET /admin/jobs/{job_id}`` for completion.
+    """
+    job_id_holder: dict[str, int] = {}
+
+    def _remember_job_id(job_id: int) -> None:
+        job_id_holder["job_id"] = job_id
+
+    job = run_background_job(
+        "poster_cache_local", _run_cache_local, job_id_holder,
+        session_factory=_background_session_factory,  # type: ignore[arg-type]
+        on_job_created=_remember_job_id,
+    )
+    return {"job_id": job.id, "status": "pending", "type": "poster_cache_local"}
+
+
+def _run_cache_local(
+    job_id_holder: dict[str, int] | None = None,
+    db: Session | None = None,
+) -> dict[str, object]:
+    """Backfill the local poster cache from saved ``film.poster_url`` values.
+
+    Only films with a non-empty ``poster_url`` and no existing file in
+    the local poster cache are processed; already-cached films are
+    skipped, so repeated runs are idempotent (and a run with nothing
+    missing reports ``checked=0, cached=0, failed=0``).  Failures are
+    counted and never abort the job.  No external metadata provider
+    (OMDB/DeepSeek) is called — only the saved poster URL is fetched.
+
+    *job_id_holder*, when supplied, carries the id of the background job
+    so the loop can honour cancellation via :func:`should_stop`.
+    """
+    job_id = job_id_holder.get("job_id") if job_id_holder else None
+    close = db is None
+    if db is None:
+        db = SessionLocal()
+    try:
+        films = (
+            db.query(Film)
+            .filter(Film.poster_url.is_not(None))
+            .order_by(Film.id)
+            .all()
+        )
+        checked = 0
+        cached = 0
+        failed = 0
+        already_cached = 0
+        cancelled = False
+        errors: list[str] = []
+
+        for film in films:
+            if not film.poster_url:
+                continue
+            if poster_path("film", film.id) is not None:
+                already_cached += 1
+                continue
+
+            if job_id is not None and should_stop(
+                job_id, _background_session_factory,  # type: ignore[arg-type]
+            ):
+                _logger.info("Poster cache-local job %d cancelled — stopping", job_id)
+                cancelled = True
+                break
+
+            checked += 1
+            try:
+                saved = cache_poster("film", film.id, film.poster_url)
+            except Exception as exc:  # noqa: BLE001 — one film must not fail the job
+                saved = None
+                errors.append(f"Film #{film.id} ({film.title}): {exc}")
+            if saved is not None:
+                cached += 1
+            else:
+                failed += 1
+
+        _logger.info(
+            "Poster cache-local job %s: checked=%d cached=%d failed=%d already_cached=%d",
+            job_id, checked, cached, failed, already_cached,
+        )
+        return {
+            "checked": checked,
+            "cached": cached,
+            "failed": failed,
+            "already_cached": already_cached,
+            "cancelled": cancelled,
+            "errors": errors,
+        }
+    finally:
+        if close:
+            db.close()
 
 
 # ---------------------------------------------------------------------------

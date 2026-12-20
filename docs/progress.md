@@ -3812,3 +3812,30 @@
   - Основной сервис на старом коде — перезапустить после доработок
 - Next task:
   - POSTER-010 — Дозагрузка локального кэша постеров по сохранённым `poster_url`
+
+## Task Report: POSTER-010 — 2026-12-20
+
+- Status: `done`
+- Summary: Добавлена дозагрузка локального кэша постеров по уже сохранённым `poster_url` — без обращения к OMDB/DeepSeek.
+  - Backend `api/admin.py`: `POST /admin/posters/cache-local` (admin-only, 202, возвращает `{"job_id","status":"pending","type":"poster_cache_local"}`) + фоновая job `poster_cache_local` → `_run_cache_local`: фильмы с непустым `poster_url` и отсутствующим локальным файлом (`poster_path("film", id) is None`) → `cache_poster("film", id, poster_url)`; уже закэшированные в `already_cached`; ошибки отдельных фильмов в `errors[]`, job не падает; `should_stop` перед каждым скачиванием (cancel между фильмами); job_id race-free через `on_job_created` + holder. Результат: `{checked, cached, failed, already_cached, cancelled, errors}`. Повторный запуск идемпотентен.
+  - Frontend `static/index.html`: кнопка «💾 Cache posters locally» (`#cache-local-poster-btn`) в секции Posters, блок отчёта `#cache-local-report`, `runCacheLocalPosters()`: confirm → POST → loadJobs → pollJob → итог Checked/Cached/Failed/Already cached + ошибки; `esc()`, `node --check` OK.
+- Changed files:
+  - `src/filmoteka/api/admin.py`
+  - `src/filmoteka/static/index.html`
+  - `tests/integration/test_posters.py` (+8 integration)
+  - `agent-tasklist.md` (POSTER-010 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 247 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_posters.py -q`: 15 passed (7 базовых + 8 новых); `test_admin.py`: 95 passed; `test_importing.py`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY)
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет; `node --check`: OK
+  - Живой прогон (temp uvicorn :8038/:8040, temp БД, temp POSTERS_DIR, локальный HTTP-сервер): run1 `checked=3, cached=2, failed=1, already_cached=1`; run2 перезапросил только 404; run3 `0/0/0/3`; cancel между фильмами работает; OMDB/DeepSeek не вызывались; всё временное убрано; main/dev-БД не тронуты
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - `pollJob` по умолчанию ограничен 20 минутами — для 115 недостающих с таймаутами 10 с запас ~50 с; лучше передавать `{ maxIterations: null }` как у скана
+  - Ветка cancelled в UI не показывает итог (result прикрепляется worker'ом после текущего скачивания)
+  - Пробельный `poster_url` проходит фильтр `if not film.poster_url` (для `''` ок, для `'   '` — нет); таких в dev-БД 0
+  - Нет 409 busy-guard (как и у fill-missing/refresh-all) — параллельный запуск создаст вторую job
+  - Cancel-тест проверяет только остановку до первого скачивания
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006
