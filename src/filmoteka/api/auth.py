@@ -32,6 +32,7 @@ from filmoteka.domain.access.sessions import (
     revoke_session,
     utcnow,
 )
+from filmoteka.infrastructure.audit import audit_event
 from filmoteka.infrastructure.database import get_db
 from filmoteka.infrastructure.rate_limit import enforce_rate_limit, reset_rate_limit
 from filmoteka.infrastructure.settings import settings
@@ -314,6 +315,13 @@ def register(
     db.add(user)
     db.commit()
     db.refresh(user)
+    audit_event(
+        "register",
+        "register",
+        actor_id=user.id,
+        ip_address=_client_ip(request),
+        details={"username": user.username},
+    )
 
     return _issue_session(db, user, request, response, remember=body.remember)
 
@@ -346,18 +354,43 @@ def login(
     )
     if user is None:
         verify_password(body.password, _DUMMY_PASSWORD_HASH)
+        audit_event(
+            "login",
+            "login",
+            result="failure",
+            ip_address=ip,
+            details={"username": body.username, "reason": "unknown_user"},
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
         )
     password_ok = verify_password(body.password, user.hashed_password)
     if not user.is_active or not password_ok:
+        audit_event(
+            "login",
+            "login",
+            actor_id=user.id,
+            result="failure",
+            ip_address=ip,
+            details={
+                "username": user.username,
+                "reason": "inactive" if not user.is_active else "invalid_credentials",
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
         )
 
     reset_rate_limit("login_user", username_key)
+    audit_event(
+        "login",
+        "login",
+        actor_id=user.id,
+        ip_address=ip,
+        details={"username": user.username},
+    )
     return _issue_session(db, user, request, response, remember=body.remember)
 
 
@@ -372,6 +405,19 @@ def logout(
     resolved = resolve_request_session(request, credentials, db)
     if resolved is not None:
         revoke_session(db, resolved[1])
+        audit_event(
+            "logout",
+            "logout",
+            actor_id=resolved[0].id,
+            ip_address=_client_ip(request),
+        )
+    else:
+        audit_event(
+            "logout",
+            "logout",
+            result="no_session",
+            ip_address=_client_ip(request),
+        )
     _clear_session_cookies(response)
 
 
@@ -382,7 +428,13 @@ def logout_all(
     db: Session = Depends(get_db),
 ) -> None:
     """Revoke all sessions of the current user."""
-    revoke_all_user_sessions(db, current_user.id)
+    revoked = revoke_all_user_sessions(db, current_user.id)
+    audit_event(
+        "logout_all",
+        "logout_all",
+        actor_id=current_user.id,
+        details={"revoked_sessions": revoked},
+    )
     _clear_session_cookies(response)
 
 
@@ -433,5 +485,12 @@ def revoke_user_session(
             detail="Session not found",
         )
     revoke_session(db, target)
+    audit_event(
+        "session_revoke",
+        "revoke_session",
+        actor_id=user.id,
+        target_type="session",
+        target_id=session_id,
+    )
     if target.id == current_session.id:
         _clear_session_cookies(response)

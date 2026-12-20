@@ -2497,7 +2497,19 @@
   **Verify:** живой прогон dump→restore на временной БД в контейнере Postgres;
   shellcheck/`bash -n`.
 
-- [ ] **PROD-011** Наблюдаемость и аудит: request_id, redaction, actor, health.
+- [x] **PROD-011** Наблюдаемость и аудит: request_id, redaction, actor, health.
+
+  **Сделано (2026-12-20):** `logging_config.py` — `redact_text` (Bearer,
+  key=value секреты, URL-креды), `redact_mapping` (рекурсивно по чувствительным
+  ключам), `sanitize_query_string` (редактирование query), `JsonFormatter`
+  применяет редактирование к message/exception/extra; `RequestLogMiddleware` —
+  `X-Request-ID` в ответе и логе, `request_id`, `client_ip`, `actor_id` из
+  состояния запроса, путь с отредактированным query; `infrastructure/audit.py`
+  (событие переживает alembic fileConfig disable_existing_loggers) и аудит
+  login/register/logout/logout-all/revoke session, bootstrap admin, admin
+  create/update user, cancel_job, backup, restore, scan, transcode без паролей
+  и токенов; `/health` больше не ходит в OMDB и не светит API-ключ; + unit и
+  integration тесты. См. docs/progress.md.
 
   **Scope:** request_id в middleware/ответе/логах; редактирование query string и
   чувствительных полей; запись actor_id в лог запроса; аудит-события login/logout/

@@ -1,5 +1,6 @@
 import logging
 import time as _time
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,9 +26,13 @@ from filmoteka.domain.access.service import hash_password
 from filmoteka.domain.tasks import (
     models as _tasks_models,  # noqa: F401 — register models for Alembic
 )
+from filmoteka.infrastructure.audit import audit_event
 from filmoteka.infrastructure.database import SessionLocal
 from filmoteka.infrastructure.library_config import load_library_config
-from filmoteka.infrastructure.logging_config import setup_json_logging
+from filmoteka.infrastructure.logging_config import (
+    sanitize_query_string,
+    setup_json_logging,
+)
 from filmoteka.infrastructure.security import (
     CsrfMiddleware,
     SecurityHeadersMiddleware,
@@ -53,36 +58,51 @@ class RequestLogMiddleware:
 
         start = _time.time()
         response_status = [200]
+        request_id = uuid.uuid4().hex
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
 
         async def _send(message: Message) -> None:
             if message["type"] == "http.response.start":
                 response_status[0] = message["status"]
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message["headers"] = headers
             await send(message)
 
         try:
             await self.app(scope, receive, _send)
         except Exception:
-            _log_request(scope, 500, start)
+            _log_request(scope, 500, start, request_id)
             raise
 
-        _log_request(scope, response_status[0], start)
+        _log_request(scope, response_status[0], start, request_id)
 
 
-def _log_request(scope: Scope, status: int, start: float) -> None:
+def _log_request(
+    scope: Scope, status: int, start: float, request_id: str
+) -> None:
     duration = _time.time() - start
     method = scope.get("method", "?")
     path = scope.get("path", "?")
-    query = scope.get("query_string", b"").decode()
+    raw_query = scope.get("query_string", b"").decode("latin-1", errors="replace")
+    query = sanitize_query_string(raw_query)
     full_path = f"{path}?{query}" if query else path
+    client = scope.get("client")
+    client_ip = client[0] if client else None
+    actor_id = (scope.get("state") or {}).get("user_id")
     logger = logging.getLogger("filmoteka.access")
     logger.info(
         "request",
         extra={
             "extra_fields": {
+                "request_id": request_id,
                 "method": method,
                 "path": full_path,
                 "status": status,
                 "duration_ms": round(duration * 1000, 1),
+                "client_ip": client_ip,
+                "actor_id": actor_id,
             }
         },
     )
@@ -144,18 +164,13 @@ def ensure_bootstrap_admin(db: Session) -> User | None:
     db.add(user)
     db.commit()
     db.refresh(user)
-    logging.getLogger("filmoteka.audit").info(
-        "bootstrap admin created",
-        extra={
-            "extra_fields": {
-                "event_type": "bootstrap_admin",
-                "actor_id": user.id,
-                "action": "create_admin",
-                "object_type": "user",
-                "object_id": user.id,
-                "result": "success",
-            }
-        },
+    audit_event(
+        "bootstrap_admin",
+        "create_admin",
+        actor_id=user.id,
+        target_type="user",
+        target_id=user.id,
+        details={"username": user.username},
     )
     return user
 

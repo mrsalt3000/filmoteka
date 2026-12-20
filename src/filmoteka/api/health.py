@@ -1,7 +1,7 @@
 """Health endpoints.
 
 * ``GET /health/live`` — trivial liveness probe (always 200, public).
-* ``GET /health`` — readiness probe (DB, Redis, external providers).
+* ``GET /health`` — readiness probe (DB, Redis; no external network call).
   In production only an authenticated administrator may read it.
 """
 
@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import logging
-from urllib.request import Request, urlopen
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from redis import Redis as RedisClient
@@ -39,7 +38,7 @@ def health_live() -> dict[str, str]:
 def health(
     current_user: User | None = Depends(get_optional_current_user),
 ) -> HealthResponse:
-    """Return overall service readiness — checks DB, Redis, and OMDB."""
+    """Return overall service readiness — checks DB and Redis only."""
     if settings.is_production:
         if current_user is None:
             raise HTTPException(
@@ -53,13 +52,16 @@ def health(
             )
     # ── Database ──
     db_status = "ok"
+    db: Session | None = None
     try:
-        db: Session = SessionLocal()
+        db = SessionLocal()
         db.execute(text("SELECT 1"))
-        db.close()
     except Exception as exc:
         _logger.warning("Health check — database: %s", exc)
         db_status = "degraded"
+    finally:
+        if db is not None:
+            db.close()
 
     # ── Redis ──
     redis_status = "ok"
@@ -71,18 +73,9 @@ def health(
         _logger.warning("Health check — redis: %s", exc)
         redis_status = "degraded"
 
-    # ── OMDB (external) ──
+    # External providers are intentionally not probed here: no outgoing
+    # network call (and no API key in a health URL) on every readiness check.
     ext_status = "ok"
-    if settings.omdb_api_key:
-        try:
-            url = f"http://www.omdbapi.com/?apikey={settings.omdb_api_key}&s=test"
-            req = Request(url, headers={"Accept": "application/json"})
-            resp = urlopen(req, timeout=3)
-            if resp.status != 200:
-                ext_status = "degraded"
-        except Exception as exc:
-            _logger.warning("Health check — OMDB: %s", exc)
-            ext_status = "unavailable"
 
     overall = "ok" if db_status == "ok" else "degraded"
 

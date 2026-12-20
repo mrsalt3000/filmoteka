@@ -4173,3 +4173,35 @@
   `agent-tasklist.md`, `docs/progress.md`.
 - Checks: `pytest tests/unit/test_worker_concurrency.py tests/integration/test_watch_concurrency.py -q` → 4 passed; `pytest tests/integration/test_admin.py tests/integration/test_media.py -q` → 150 passed; `ruff` по изменённым файлам → clean; `mypy` worker/database/watching → только pre-existing ошибки типизации `session_factory` в worker.
 - Next task: PROD-009 — production Compose, hardening образов и Caddy HTTPS (агент уже работает).
+
+## Task Report: PROD-011 — 2026-12-20
+
+- Status: `done`
+- Summary: наблюдаемость, редактирование секретов, аудит и health без внешнего вызова.
+  - `infrastructure/logging_config.py`: `is_sensitive_key`, `redact_text`
+    (Bearer, key=value секреты, URL-креды), `redact_mapping`, `sanitize_query_string`;
+    `JsonFormatter` редактирует message, exception и extra_fields.
+  - `app.py::RequestLogMiddleware`: `X-Request-ID` в ответе и JSON-логе,
+    `request_id`, `client_ip`, `actor_id` (из `request.state.user_id`),
+    `path` с отредактированным query; 500-лог тоже с request_id.
+  - `infrastructure/audit.py`: `audit_event` с полями event_type/action/result/
+    actor_id/target/ip/details (details проходят redaction); логгер
+    разблокируется при каждом вызове, т.к. alembic `fileConfig` с
+    `disable_existing_loggers=True` отключал созданный ранее логгер в тестах/деве.
+  - Аудит-события: register/login success/failure/logout/logout_all/session_revoke;
+    bootstrap admin; admin create/update user, cancel_job, backup, restore,
+    import_scan, transcode_audio. Пароли/токены не передаются и не попадают в лог.
+  - `api/health.py`: внешний OMDB-запрос удалён (external=ok без сети), сессия БД
+    закрывается в finally.
+  - Тесты: `tests/unit/test_logging_redaction.py` (6 тестов: query, text,
+    mapping, formatter), `tests/integration/test_observability.py` (4 теста:
+    request_id/redaction, actor_id, аудит входа/выхода/отзыва без секретов,
+    health без urlopen).
+- Changed files: `src/filmoteka/infrastructure/logging_config.py`,
+  `src/filmoteka/infrastructure/audit.py`, `src/filmoteka/app.py`,
+  `src/filmoteka/api/health.py`, `src/filmoteka/api/auth.py`,
+  `src/filmoteka/api/admin.py`, `tests/unit/test_logging_redaction.py`,
+  `tests/integration/test_observability.py`, `agent-tasklist.md`,
+  `docs/progress.md`.
+- Checks: `pytest tests/unit/test_logging_redaction.py tests/integration/test_observability.py tests/integration/test_auth.py tests/integration/test_admin.py -q` → 151 passed (после финальной правки ожидания в unit-тесте — 10/10 observability-тестов); `ruff` и `mypy` по изменённым файлам → clean.
+- Next task: PROD-009/010 — забрать результаты фоновых агентов, проверить и закоммитить.

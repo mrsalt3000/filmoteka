@@ -74,6 +74,7 @@ from filmoteka.domain.tasks.models import (
 )
 from filmoteka.domain.tasks.worker import run_background_job, should_stop
 from filmoteka.domain.watching.models import WatchEvent
+from filmoteka.infrastructure.audit import audit_event
 from filmoteka.infrastructure.database import SessionLocal, get_db
 from filmoteka.infrastructure.library_config import LibraryConfig
 from filmoteka.infrastructure.media_probe import MediaProbeError, probe_media
@@ -220,6 +221,14 @@ def cancel_job(
         from datetime import datetime as _dt
         job.completed_at = _dt.now()
     db.commit()
+    audit_event(
+        "admin_cancel_job",
+        "cancel_job",
+        actor_id=current_user.id,
+        target_type="job",
+        target_id=job.id,
+        details={"job_status": job.status},
+    )
 
     # Release scan guard if cancelling a scan job
     global _active_scan_job_id, _active_transcode_job_id  # noqa: PLW0603
@@ -440,6 +449,13 @@ def admin_create_backup(
         "backup", _run_backup,
         session_factory=_background_session_factory,
     )
+    audit_event(
+        "admin_backup",
+        "create_backup",
+        actor_id=current_user.id,
+        target_type="job",
+        target_id=job.id,
+    )
     return {"job_id": job.id, "status": "pending", "type": "backup"}
 
 
@@ -533,6 +549,14 @@ def admin_restore_backup(
         "restore", _run_restore, filename,
         session_factory=_background_session_factory,
     )
+    audit_event(
+        "admin_restore",
+        "restore_backup",
+        actor_id=current_user.id,
+        target_type="job",
+        target_id=job.id,
+        details={"filename": filename},
+    )
     return {"job_id": job.id, "status": "pending", "type": "restore"}
 
 
@@ -614,6 +638,14 @@ def admin_create_user(
     db.add(user)
     db.commit()
     db.refresh(user)
+    audit_event(
+        "admin_create_user",
+        "create_user",
+        actor_id=current_user.id,
+        target_type="user",
+        target_id=user.id,
+        details={"username": user.username, "role": user.role},
+    )
     return user
 
 
@@ -641,19 +673,31 @@ def admin_update_user(
             ),
         )
 
+    changes: dict[str, object] = {}
     if body.is_active is not None:
         if body.is_active is False and user.id == current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot deactivate your own account",
             )
+        changes["is_active"] = body.is_active
         user.is_active = body.is_active
         if not body.is_active:
             revoke_all_user_sessions(db, user.id)
 
+    if body.age_group is not None:
+        changes["age_group"] = body.age_group
     user.age_group = body.age_group
     db.commit()
     db.refresh(user)
+    audit_event(
+        "admin_update_user",
+        "update_user",
+        actor_id=current_user.id,
+        target_type="user",
+        target_id=user.id,
+        details=changes,
+    )
     return user
 
 
@@ -696,6 +740,13 @@ def import_scan(
             on_job_created=_register_scan_progress,
         )
         job_id = job_id_box[0] if job_id_box else _active_scan_job_id
+    audit_event(
+        "admin_import_scan",
+        "start_scan",
+        actor_id=current_user.id,
+        target_type="job",
+        target_id=job_id,
+    )
     return {"job_id": job_id, "status": "pending", "type": "import_scan"}
 
 
@@ -2446,6 +2497,13 @@ def transcode_media_audio(
         _active_transcode_job_id = job.id
     with _transcode_lock:
         _transcode_progress.clear()
+    audit_event(
+        "admin_transcode",
+        "start_transcode",
+        actor_id=current_user.id,
+        target_type="job",
+        target_id=job.id,
+    )
     return {"job_id": job.id, "status": "pending", "type": "transcode_audio"}
 
 
