@@ -2277,3 +2277,222 @@
   **Verify:** `pytest tests/unit tests/integration -q` (сверка с pre-existing);
   живой прогон скана на небольшой папке или реальной библиотеке с проверкой
   UI/эндпоинта прогресса; `ruff`, `mypy`.
+
+---
+
+# 7. Production readiness (внешний хостинг)
+
+Основание: памятка `knowledge3000/home-service-security.md`; план и матрица разрывов —
+`docs/production-readiness-plan.md`. Цель блока: размещение Filmoteka на отдельном
+внешнем сервере с HTTPS, многопользовательским режимом одновременной работы и
+серверными сессиями («сервер помнит пользователя»). Важные развилки (MFA админа,
+политика регистрации, Argon2id, off-host копия медиатеки, очередь задач) —
+в разделе 6 плана; выполненные P0-задачи от развилок не зависят.
+
+- [x] **PROD-001** Создать план доработки до production и завести задачи PROD-002…PROD-014.
+
+  **Сделано (2026-12-20):** `docs/production-readiness-plan.md` (целевая архитектура,
+  матрица разрывов по девяти мерам, целевые решения, очередь задач, развилки,
+  внешняя приёмка); раздел 7 в `agent-tasklist.md`.
+
+  **Acceptance:** план покрывает девять мер памятки, многопользовательский режим,
+  постоянный вход и внешний хостинг; у каждой работы есть ID и критерии проверки.
+
+  **Verify:** сверка плана с памяткой и текущим кодом (auth, compose, Caddy, backup).
+
+- [ ] **PROD-002** Production-конфигурация и fail-fast валидация секретов/режимов.
+
+  **Scope:** `infrastructure/settings.py` (environment, allowed_hosts, session/cookie/
+  CSRF/rate-limit/password/настройки, чтение `*_FILE` секретов), production-валидатор
+  (нельзя `change-me`, короткий SECRET_KEY, `*` в ALLOWED_HOSTS, небезопасные cookie/
+  открытая регистрация/слабый пароль), запрет dev-сида админа в production,
+  bootstrap-админ из секрета; unit-тесты настроек; `.env.example` с новыми переменными.
+
+  **Acceptance:** production с небезопасными значениями падает на старте с понятной
+  ошибкой; dev-режим и существующие тесты не ломаются; секреты читаются из файлов.
+
+  **Verify:** unit-тесты Settings; ruff/mypy; `python -c "import ..."` с dev/.env.
+
+- [ ] **PROD-003** Серверные сессии, постоянный вход по cookie, отзыв сессий.
+
+  **Scope:** модель `UserSession` + миграция; сервис opaque-токенов (hash в БД);
+  `POST /auth/login|register` создают сессию и выставляют HttpOnly cookie +
+  Bearer-токен; `_get_current_user`/`get_optional_current_user` проверяют сессию
+  (срок, idle, revoked, активность пользователя); `POST /auth/logout`,
+  `POST /auth/logout-all`, `GET/DELETE /auth/sessions`; фронтенд переходит на cookie
+  и вызывает logout; integration-тесты жизненного цикла сессии.
+
+  **Acceptance:** повторный визит не требует пароля; logout/revoke закрывает доступ
+  сразу; две сессии одного пользователя независимы; сессия администратора короче.
+
+  **Verify:** unit + integration auth/sessions; live curl с cookie jar.
+
+- [ ] **PROD-004** CSRF, security headers, TrustedHost, доверие proxy, отключение docs.
+
+  **Scope:** middleware CSRF (double-submit cookie+header, Bearer освобождён),
+  `GET /auth/csrf`; middleware security headers + CSP; `TrustedHostMiddleware` по
+  `ALLOWED_HOSTS`; `FastAPI(docs_url=None...)` в production; `/health` только админ
+  в production; настройка proxy headers; фронтенд добавляет `X-CSRF-Token` ко всем
+  небезопасным fetch; тесты.
+
+  **Acceptance:** cookie-POST без токена — 403, с токеном — работает; Bearer-клиенты
+  не затронуты; в production docs/redoc/openapi отсутствуют, Host чужой отклоняется.
+
+  **Verify:** integration-тесты CSRF/headers/host; `curl -I` проверка заголовков.
+
+- [ ] **PROD-005** Парольная политика, защита логина, закрытие регистрации,
+  bootstrap-администратор.
+
+  **Scope:** валидаторы пароля (минимум dev/prod, максимум байт bcrypt), фиктивный
+  bcrypt-хеш для неизвестного логина, единый ответ 401 для неактивных/неверных,
+  `ALLOW_REGISTRATION` (в production закрыт), bootstrap-админ из файла секрета при
+  пустой БД; тесты.
+
+  **Acceptance:** слабый/длинный пароль отклоняется по правилам режима; логин не
+  раскрывает существование пользователя; register в production — 403; первый админ
+  создаётся без пароля в env/compose.
+
+  **Verify:** unit + integration auth; проверка старта с production settings.
+
+- [ ] **PROD-006** Rate limiting входа, регистрации и дорогих операций.
+
+  **Scope:** Redis-лимитер (fixed window, INCR/EXPIRE, ключ по IP/пользователю/операции,
+  `429` + `Retry-After`) с in-memory fallback при недоступности Redis; включение в
+  production; лимиты на login (IP+username, IP), register, mood-recommendations,
+  тяжёлые admin-операции; unit/integration тесты с тестовым лимитом.
+
+  **Acceptance:** превышение лимита логина возвращает 429 и не создаёт сессий;
+  разные пользователи/IP не блокируют друг друга; при отказе Redis сервис не падает.
+
+  **Verify:** unit-тесты лимитера (memory/Redis); integration login 429.
+
+- [ ] **PROD-007** Авторизация контента и детские ограничения на всех маршрутах.
+
+  **Scope:** зависимость доступа к контенту (в production вход обязателен для films,
+  series, media, posters; в dev поведение сохраняется для тестов); детские ограничения
+  на film detail, series list/detail/episodes/continue, stream, adjacent, watch-state,
+  watch/start; скрытие `file_path`/`needs_review` для не-админа в карточке; тесты.
+
+  **Acceptance:** аноним в production получает 401 на контент; ребёнок не открывает и
+  не стримит фильм выше возрастной группы по прямому id; чужую историю не читает/не
+  меняет; обычный пользователь не видит серверные пути.
+
+  **Verify:** integration-тесты на production-режим и child-профиль; live smoke.
+
+- [ ] **PROD-008** Многопользовательская конкурентность: пул БД, watch events, задачи.
+
+  **Scope:** настройки пула SQLAlchemy (`pool_size`, `max_overflow`, `pool_pre_ping`,
+  `pool_recycle`); миграция уникального частичного индекса активных `watch_events`
+  (с дедупликацией) + race-safe `start_watch`; блокировки вокруг `_active_*_job_id`
+  (scan/transcode и др.) и семафор `MAX_CONCURRENT_JOBS` для фоновых задач; таймаут
+  LLM-вызовов; тесты конкурентности.
+
+  **Acceptance:** два одновременных `start_watch` дают один незавершённый event;
+  одновременный запуск scan/transcode не дублируется; число параллельных jobs
+  ограничено; unit/integration зелёные.
+
+  **Verify:** unit-тесты настроек/семафора; integration race start_watch; миграции.
+
+- [ ] **PROD-009** Production Compose, hardening образов и Caddy HTTPS.
+
+  **Scope:** `docker-compose.prod.yml` (Caddy 80/443, API без published ports, db/redis
+  только internal-сеть, секреты-файлы, non-root/read-only/cap_drop/no-new-privileges/
+  tmpfs, mem/cpu/pids limits, healthchecks, migrate-сервис, runtime-роль БД, Redis с
+  паролем); `docker/Caddyfile`/prod-вариант с HTTPS-доменом, HSTS, body limit,
+  timeouts, security headers; Dockerfiles non-root + `PYTHONDONTWRITEBYTECODE`;
+  `.dockerignore`; обновить `.env.example`.
+
+  **Acceptance:** `docker compose -f docker-compose.prod.yml config` валиден и не
+  содержит секретов; наружу только 80/443; контейнеры non-root/read-only; API
+  запускается одной репликой; dev compose продолжает работать.
+
+  **Verify:** `docker compose config`; сборка образа (если доступна); проверка Caddy
+  конфигурации; live smoke на временном проекте.
+
+- [ ] **PROD-010** Production backup/restore и проверка восстановления.
+
+  **Scope:** `scripts/prod-backup.sh` (pg_dump, gzip, sha256, retention 7/4/3,
+  опциональный off-host hook, манифест/опция медиа), `scripts/prod-restore.sh`
+  (проверка checksum, восстановление в указанную БД), обновить `docs/backup-restore.md`;
+  тест восстановления на временной БД.
+
+  **Acceptance:** backup создаётся, повторный запуск ротирует старые; restore в чистую
+  БД возвращает данные; скрипты не печатают пароли; инструкция описывает расписание
+  и проверку.
+
+  **Verify:** живой прогон dump→restore на временной БД в контейнере Postgres;
+  shellcheck/`bash -n`.
+
+- [ ] **PROD-011** Наблюдаемость и аудит: request_id, redaction, actor, health.
+
+  **Scope:** request_id в middleware/ответе/логах; редактирование query string и
+  чувствительных полей; запись actor_id в лог запроса; аудит-события login/logout/
+  revoke/register и ключевых admin-действий без секретов; `/health` без внешнего
+  OMDB-запроса и с ограничением в production; тесты.
+
+  **Acceptance:** тестовый секрет в query/заголовке не попадает в лог; по request_id
+  находится запрос и актор; событие входа/отказа/отзыва пишется; health не ходит
+  во внешний сервис.
+
+  **Verify:** unit/интеграционные тесты логов; curl health.
+
+- [ ] **PROD-012** Runbook развёртывания и внешняя приёмка.
+
+  **Scope:** `docs/production-runbook.md`: подготовка сервера (Docker, firewall
+  IPv4/IPv6, SSH по ключу/overlay), DNS/TLS, секреты и права файлов, первый запуск
+  и bootstrap-админ, обновления и миграции, backup/restore cron/systemd, проверка
+  обхода портов, инцидент и отзыв сессий, ритм обслуживания, чек-лист внешней
+  приёмки; обновить README.
+
+  **Acceptance:** по runbook можно развернуть сервис с нуля и проверить P0-чек-лист;
+  команды не содержат реальных секретов.
+
+  **Verify:** вычитка + сверка команд с `docker-compose.prod.yml`/скриптами.
+
+- [ ] **PROD-013** Финальная приёмка production-блока.
+
+  **Scope:** полный прогон unit/integration/e2e, ruff/mypy по изменённым файлам;
+  живой многопользовательский прогон (два пользователя одновременно, cookie-вход без
+  повторного пароля, revoke, доступ/детские ограничения, rate limit, headers);
+  независимое ревью; отчёт в `docs/progress.md`.
+
+  **Acceptance:** все новые проверки зелёные; известные pre-existing падения
+  зафиксированы; живой прогон подтверждает сценарий; отчёт содержит хвосты и
+  развилки для человека.
+
+  **Verify:** `pytest tests/unit tests/integration tests/e2e -q`; live curl/uvicorn;
+  ruff; mypy.
+
+- [ ] **PROD-014** MFA администратора / приватный админ-доступ (развилка).
+
+  **Статус:** `blocked` — ожидает решения человека (варианты A: TOTP в приложении +
+  recovery-коды; B: приватный админ-маршрут через overlay/VPN; C: внешний IdP).
+  Реализация начинается после выбора варианта; до этого администратор защищён
+  уникальным паролем, rate limit, серверными сессиями и HTTPS.
+
+  **Acceptance:** выбранный вариант реализован и проверен негативным сценарием
+  (без второго фактора/вне приватного контура админ-доступ отклоняется).
+
+  **Verify:** по выбранному варианту.
+
+- [ ] **PROD-015** Тестовое развёртывание на `tablet-server` (192.168.0.50).
+
+  **Основание (2026-12-20):** пользователь предоставил тестовый сервер
+  `tablet-server` (Ubuntu 26.04, 14 ГБ RAM, Docker 29.1.3 + Compose 2.40.3,
+  SSH `mrsalt@192.168.0.50` по ключу). Сейчас там работает `learning_sql`
+  (контейнеры `learning_sql_*`, системный Caddy на :80 с Basic Auth); публичного
+  IP нет (CGNAT), открыты только 22/80; `sudo` без пароля недоступен.
+
+  **Scope:** отдельный каталог `~/filmoteka-staging` и отдельный Compose-проект;
+  публикация портов только на `127.0.0.1:8080/8443`; доступ с ПК через
+  SSH-туннель; секреты на стенде `600`; перенос образов по LAN при нестабильном
+  интернете; проверка входа/сессий/двух пользователей/прав/лимитов/заголовков
+  на стенде. `learning_sql`, его контейнеры, Caddy и порт 80 не трогать.
+
+  **Acceptance:** Filmoteka доступна на стенде через SSH-туннель, `learning_sql`
+  продолжает отвечать; два тестовых пользователя одновременно работают,
+  перезапуск браузера сохраняет вход, revoke работает; после проверки стенд
+  можно погасить (`docker compose down`), данные learning_sql не затронуты.
+
+  **Verify:** SSH-прогон compose, туннелированные curl-проверки, `docker compose
+  ps`, сравнение состояния `learning_sql` до/после.
