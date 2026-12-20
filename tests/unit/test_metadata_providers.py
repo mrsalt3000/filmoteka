@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import io
+import logging
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
+
+import pytest
 
 from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
+    OmdbQuotaExceeded,
+    OmdbSearchContext,
     clean_title_for_omdb,
     detect_search_type,
     omdb_search_poster,
@@ -282,8 +289,8 @@ class TestOmdbSearchPosterV2:
         # 3 calls: ?t=, ?s=, ?i=
         assert len(call_log) == 3
 
-    def test_double_shot_when_type_none(self) -> None:
-        """No type → tries series, then movie, then final fallback."""
+    def test_chain_length_when_type_none(self) -> None:
+        """No type → exact, search, then one final fallback (3 requests)."""
         call_log: list[str] = []
 
         def side_effect(req: Any, **kw: Any) -> MagicMock:
@@ -299,11 +306,34 @@ class TestOmdbSearchPosterV2:
             )
 
         assert result is None  # nothing found
-        # First pass: ?t=, ?s= (no type)
-        # Then type=series: ?t=+type=series, ?s=+type=series
-        # Then type=movie: ?t=+type=movie, ?s=+type=movie
-        # Final fallback: ?s= (no year, no type)
-        assert len(call_log) >= 6
+        # exact ?t= → search ?s= → fallback ?s= (no year/type)
+        assert len(call_log) == 3
+        assert "t=Unknown" in call_log[0]
+        assert "s=Unknown" in call_log[1]
+        assert "y=2000" not in call_log[2]
+        assert "type=" not in " ".join(call_log)
+
+    def test_chain_length_with_concrete_type(self) -> None:
+        """Concrete type → exact then search only, no fallback or type sweep."""
+        call_log: list[str] = []
+
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            call_log.append(url)
+            return _mock_response(200, b"""
+                {"Response": "False", "Error": "Not found!"}
+            """)
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Unknown", 2000), self.API_KEY, type_="movie",
+            )
+
+        assert result is None
+        assert len(call_log) == 2
+        assert all("type=movie" in url for url in call_log)
+        assert "t=Unknown" in call_log[0]
+        assert "s=Unknown" in call_log[1]
 
     def test_type_is_passed_in_url(self) -> None:
         """When type_=series, the URL contains type=series."""
@@ -326,6 +356,175 @@ class TestOmdbSearchPosterV2:
             )
 
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Quota detection, context cache and job circuit breaker
+# ---------------------------------------------------------------------------
+
+
+class TestOmdbQuotaAndCache:
+    """Quota recognition, error classification and per-job caching."""
+
+    API_KEY = "test_key_quota"
+    LOGGER = "filmoteka.infrastructure.metadata_providers"
+
+    def test_http_401_request_limit_reached_raises_quota(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """HTTP 401 Request limit reached → OmdbQuotaExceeded, one warning."""
+        body = b'{"Response": "False", "Error": "Request limit reached!"}'
+        http_err = HTTPError(
+            "http://www.omdbapi.com/?t=Any", 401, "Unauthorized", {}, io.BytesIO(body),
+        )
+        context = OmdbSearchContext()
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET, side_effect=http_err,
+        ) as mock_urlopen:
+            with pytest.raises(OmdbQuotaExceeded):
+                omdb_search_poster_v2(
+                    CleanedTitle("Any", 2000), self.API_KEY,
+                    type_="movie", context=context,
+                )
+
+            assert context.quota_exhausted is True
+            # Subsequent call in the same job must not hit the network.
+            with pytest.raises(OmdbQuotaExceeded):
+                omdb_search_poster_v2(
+                    CleanedTitle("Other", 2001), self.API_KEY,
+                    type_="movie", context=context,
+                )
+
+        assert mock_urlopen.call_count == 1
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == self.LOGGER
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is None
+        assert "quota" in warnings[0].getMessage().lower()
+
+    def test_response_status_401_request_limit_reached_raises_quota(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Non-raising 401 response with quota body is also recognized."""
+        body = b'{"Response": "False", "Error": "Request limit reached!"}'
+        response = _mock_response(401, body)
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET, return_value=response,
+        ), pytest.raises(OmdbQuotaExceeded):
+            omdb_search_poster_v2(
+                CleanedTitle("Any", 2000), self.API_KEY, type_="movie",
+            )
+
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == self.LOGGER
+        ]
+        assert len(warnings) == 1
+
+    def test_http_401_invalid_api_key_is_not_quota(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """HTTP 401 Invalid API key is handled as a warning, not a quota."""
+        body = b'{"Response": "False", "Error": "Invalid API key!"}'
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET,
+            side_effect=lambda *_a, **_kw: HTTPError(
+                "http://www.omdbapi.com/?t=Any", 401, "Unauthorized", {},
+                io.BytesIO(body),
+            ),
+        ):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Any", 2000), self.API_KEY, type_="movie",
+            )
+
+        assert result is None
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.name == self.LOGGER
+        ]
+        assert warnings
+        assert all("invalid api key" in r.getMessage().lower() for r in warnings)
+        assert not any("quota" in r.getMessage().lower() for r in warnings)
+
+    def test_network_error_still_logged_as_before(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """URLError remains a logged network error returning None."""
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET, side_effect=URLError("connection refused"),
+        ):
+            result = omdb_search_poster(
+                "Any", 2000, self.API_KEY,
+            )
+
+        assert result is None
+        errors = [
+            r for r in caplog.records
+            if r.name == self.LOGGER and "network error" in r.getMessage().lower()
+        ]
+        assert errors
+        assert errors[0].exc_info is not None
+
+    def test_cache_hit_positive_skips_second_request(self) -> None:
+        """Same normalized title/year/type returns cached poster, one HTTP call."""
+        body = b'{"Title": "My Movie", "Poster": "http://p.jpg", "Response": "True"}'
+        context = OmdbSearchContext()
+        with patch(PATCH_TARGET) as mock_urlopen:
+            mock_urlopen.return_value = _mock_response(200, body)
+            first = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+            second = omdb_search_poster_v2(
+                CleanedTitle("my  movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert first == ("http://p.jpg", "omdb")
+        assert second == first
+        assert mock_urlopen.call_count == 1
+
+    def test_cache_hit_negative_skips_second_request(self) -> None:
+        """Negative results are cached too (no repeated HTTP on a miss)."""
+        body = b'{"Response": "False", "Error": "Movie not found!"}'
+        context = OmdbSearchContext()
+        with patch(PATCH_TARGET) as mock_urlopen:
+            mock_urlopen.return_value = _mock_response(200, body)
+            first = omdb_search_poster_v2(
+                CleanedTitle("Missing", 1999), self.API_KEY,
+                type_="movie", context=context,
+            )
+            calls_after_first = mock_urlopen.call_count
+            second = omdb_search_poster_v2(
+                CleanedTitle("MISSING", 1999), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert first is None
+        assert second is None
+        assert calls_after_first == 2  # exact + search
+        assert mock_urlopen.call_count == calls_after_first
+
+    def test_contexts_are_isolated_between_jobs(self) -> None:
+        """A fresh context does not inherit cache or quota from another job."""
+        body = b'{"Response": "False", "Error": "Movie not found!"}'
+        ctx1 = OmdbSearchContext()
+        ctx2 = OmdbSearchContext()
+        ctx1.mark_quota_exhausted()
+        assert ctx1.quota_exhausted is True
+        assert ctx2.quota_exhausted is False
+
+        with patch(PATCH_TARGET) as mock_urlopen:
+            mock_urlopen.return_value = _mock_response(200, body)
+            result = omdb_search_poster_v2(
+                CleanedTitle("Missing", 1999), self.API_KEY,
+                type_="movie", context=ctx2,
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 2
 
 
 # ---------------------------------------------------------------------------

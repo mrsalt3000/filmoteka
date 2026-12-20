@@ -755,6 +755,79 @@ class TestAdminPosterSearchTitle:
         assert titles == ["Brother", "Брат (1997)"]
 
 
+class TestAdminPosterQuota:
+    """Poster jobs stop querying OMDB after the quota is exhausted."""
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_stops_on_quota(
+        self, db_session: Session
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+        from filmoteka.infrastructure.metadata_providers import OmdbQuotaExceeded
+
+        for i in range(3):
+            db_session.add(Film(title=f"Quota Film {i}", year=2020 + i))
+        db_session.commit()
+
+        mock = MagicMock(side_effect=[
+            ("http://new/ok.jpg", "omdb"),
+            OmdbQuotaExceeded("Request limit reached!"),
+        ])
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", mock,
+        ), patch(
+            "filmoteka.api.admin.cache_poster",
+        ):
+            result = _run_fill_missing(db=db_session)
+
+        assert result is not None
+        assert result["total"] == 3
+        assert result["updated"] == 1
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is True
+        assert result["skipped_due_to_quota"] == 1
+        assert mock.call_count == 2  # 1st ok, 2nd quota, 3rd never queried
+        films = db_session.query(Film).all()
+        assert sum(1 for f in films if f.poster_url is not None) == 1
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_refresh_all_stops_on_quota(
+        self, db_session: Session
+    ) -> None:
+        from filmoteka.api.admin import _run_refresh_all
+        from filmoteka.infrastructure.metadata_providers import OmdbQuotaExceeded
+
+        for i in range(3):
+            db_session.add(Film(
+                title=f"Refresh Quota {i}", year=2020 + i,
+                poster_url="http://old/x.jpg", poster_source="old",
+            ))
+        db_session.commit()
+
+        mock = MagicMock(side_effect=[
+            ("http://new/ok.jpg", "omdb"),
+            OmdbQuotaExceeded("Request limit reached!"),
+        ])
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2", mock,
+        ), patch(
+            "filmoteka.api.admin.cache_poster",
+        ):
+            result = _run_refresh_all(db=db_session)
+
+        assert result is not None
+        assert result["total"] == 3
+        assert result["updated"] == 1
+        assert result["errors"] == []
+        assert result["quota_exhausted"] is True
+        assert result["skipped_due_to_quota"] == 1
+        assert mock.call_count == 2
+        refreshed = db_session.query(Film).filter(
+            Film.poster_url == "http://new/ok.jpg"
+        ).all()
+        assert len(refreshed) == 1
+
+
 class TestAdminFilmEdit:
     """PUT /admin/films/{film_id} — film card editing."""
 

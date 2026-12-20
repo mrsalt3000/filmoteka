@@ -10,15 +10,77 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from typing import cast
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 logger = logging.getLogger(__name__)
 
 OMDB_API_BASE = "http://www.omdbapi.com"
+
+
+class OmdbQuotaExceeded(Exception):  # noqa: N818
+    """OMDB reported that the daily request quota is exhausted.
+
+    Raised on ``HTTP 401`` with ``"Error": "Request limit reached!"`` (or a
+    ``200`` body carrying the same error).  Callers should stop querying
+    OMDB for the remainder of the current job instead of retrying.
+    """
+
+
+class OmdbSearchContext:
+    """Per-job OMDB state: result cache and quota circuit breaker.
+
+    Create one instance per import/poster job and pass it to
+    :func:`omdb_search_poster_v2`.  Nothing is shared between jobs, so a
+    quota hit or cached miss never leaks across independent runs.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[
+            tuple[str, int | None, str | None],
+            tuple[str, str] | None,
+        ] = {}
+        self._quota_exhausted = False
+
+    @staticmethod
+    def cache_key(
+        title: str,
+        year: int | None,
+        type_: str | None,
+    ) -> tuple[str, int | None, str | None]:
+        normalized = " ".join(title.casefold().split())
+        return (normalized, year, type_)
+
+    @property
+    def quota_exhausted(self) -> bool:
+        with self._lock:
+            return self._quota_exhausted
+
+    def mark_quota_exhausted(self) -> None:
+        with self._lock:
+            self._quota_exhausted = True
+
+    def get_cached(
+        self,
+        key: tuple[str, int | None, str | None],
+    ) -> tuple[bool, tuple[str, str] | None]:
+        with self._lock:
+            if key in self._cache:
+                return True, self._cache[key]
+            return False, None
+
+    def set_cached(
+        self,
+        key: tuple[str, int | None, str | None],
+        value: tuple[str, str] | None,
+    ) -> None:
+        with self._lock:
+            self._cache[key] = value
 
 
 # ---------------------------------------------------------------------------
@@ -220,49 +282,75 @@ def omdb_search_poster_v2(
     cleaned: CleanedTitle,
     api_key: str,
     type_: str | None = None,
+    context: OmdbSearchContext | None = None,
 ) -> tuple[str, str] | None:
-    """Search OMDB for a poster using a type-aware multi-step strategy.
+    """Search OMDB for a poster using a compact type-aware strategy.
 
-    Steps:
-    1. Exact title match with type: ``?t=<title>&y=<year>&type=<type>``
-    2. Fuzzy search with type: ``?s=<title>&y=<year>&type=<type>``
-    3. IMDb ID lookup from best candidate: ``?i=<imdbID>``
-    4. If ``type_`` is ``None``, repeat 1–3 with ``type=series`` then ``type=movie``
-    5. Fallback: ``?s=<title>`` without year or type
+    1. Exact title match: ``?t=<title>&y=<year>&type=<type>``
+    2. Fuzzy search: ``?s=<title>&y=<year>&type=<type>``, followed by
+       ``?i=<imdbID>`` when the best candidate has no poster.
+    3. Only when ``type_`` is ``None``: fallback ``?s=<title>`` without
+       year/type.  A concrete type gets just exact → search.
+
+    When *context* is supplied, results (including misses) are cached by
+    normalised ``(title, year, type)`` and an exhausted OMDB quota raises
+    :class:`OmdbQuotaExceeded` for the rest of the job.
 
     Returns ``(poster_url, "omdb")`` on success, or ``None``.
     """
     title = cleaned.title
     year = cleaned.year
 
-    types_to_try: list[str | None] = [type_] if type_ else [None, "series", "movie"]
+    if context is None:
+        context = OmdbSearchContext()
 
-    for try_type in types_to_try:
-        result = _omdb_v2_exact(title, year, api_key, try_type)
-        if result is not None:
-            return result
+    if context.quota_exhausted:
+        raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
 
-        result = _omdb_v2_search_fallback(title, year, api_key, try_type)
-        if result is not None:
-            return result
+    cache_key = context.cache_key(title, year, type_)
+    hit, cached = context.get_cached(cache_key)
+    if hit:
+        logger.debug("OMDB cache hit for %r (year=%s, type=%s)", title, year, type_)
+        return cached
 
-        # If we already tried with a concrete type and found nothing on s=
-        # (which also tries i= internally), stop doubling for None.
-        if try_type is not None:
-            continue
+    try:
+        result = _omdb_v2_lookup(title, year, api_key, type_)
+    except OmdbQuotaExceeded:
+        context.mark_quota_exhausted()
+        raise
 
-    # Final fallback — legacy s= without year/type
-    logger.info("OMDB v2 final fallback for %r — s= without year/type", title)
-    results = _omdb_search(title, None, api_key)
-    if results is not None:
-        for r in results:
-            poster_url = _extract_poster(r)
-            if poster_url is not None:
-                logger.info(
-                    "OMDB poster found for %r (final fallback, match %s): %s",
-                    title, r.get("Title", "?"), poster_url,
-                )
-                return (poster_url, "omdb")
+    context.set_cached(cache_key, result)
+    return result
+
+
+def _omdb_v2_lookup(
+    title: str,
+    year: int | None,
+    api_key: str,
+    type_: str | None,
+) -> tuple[str, str] | None:
+    """Execute the compact OMDB v2 request chain for one query."""
+    result = _omdb_v2_exact(title, year, api_key, type_)
+    if result is not None:
+        return result
+
+    result = _omdb_v2_search_fallback(title, year, api_key, type_)
+    if result is not None:
+        return result
+
+    if type_ is None:
+        # Final fallback — legacy s= without year/type
+        logger.info("OMDB v2 final fallback for %r — s= without year/type", title)
+        results = _omdb_search(title, None, api_key)
+        if results is not None:
+            for r in results:
+                poster_url = _extract_poster(r)
+                if poster_url is not None:
+                    logger.info(
+                        "OMDB poster found for %r (final fallback, match %s): %s",
+                        title, r.get("Title", "?"), poster_url,
+                    )
+                    return (poster_url, "omdb")
 
     logger.info("OMDB poster not found for %r (year=%s)", title, year)
     return None
@@ -439,6 +527,111 @@ def omdb_search_poster(
 # ---------------------------------------------------------------------------
 
 
+def _is_quota_error(err: str) -> bool:
+    """Return ``True`` if an OMDB error message means quota exhaustion."""
+    low = err.lower()
+    return "request limit reached" in low or "limit reached" in low
+
+
+def _is_invalid_api_key_error(err: str) -> bool:
+    """Return ``True`` if an OMDB error message means an invalid API key."""
+    low = err.lower()
+    return "invalid api key" in low or "invalid key" in low
+
+
+def _extract_error_message(raw: bytes | str) -> str | None:
+    """Extract ``Error`` from an OMDB JSON error body, if present."""
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        data = json.loads(text)
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        err = data.get("Error")
+        if isinstance(err, str) and err:
+            return err
+    return None
+
+
+def _raise_if_quota_error(err: str, label: str) -> None:
+    """Raise :class:`OmdbQuotaExceeded` (with one warning) on quota errors."""
+    if _is_quota_error(err):
+        logger.warning("OMDB quota exhausted for %r: %s", label, err)
+        raise OmdbQuotaExceeded(err)
+
+
+def _omdb_request(
+    params: dict[str, str],
+    label: str,
+) -> dict[str, object] | None:
+    """Perform one OMDB request, translating errors to the public contract.
+
+    Quota exhaustion raises :class:`OmdbQuotaExceeded`; invalid API keys,
+    network errors and other failures are logged and return ``None``.
+    """
+    try:
+        url = f"{OMDB_API_BASE}/?{urlencode(params)}"
+        req = Request(url, headers={"Accept": "application/json"})
+        resp = urlopen(req, timeout=10)
+
+        if resp.status != 200:
+            if resp.status == 401:
+                err = _extract_error_message(resp.read())
+                if err is not None:
+                    _raise_if_quota_error(err, label)
+                    if _is_invalid_api_key_error(err):
+                        logger.warning(
+                            "OMDB invalid API key for %r: %s", label, err,
+                        )
+                        return None
+            logger.warning("OMDB %s returned %s", label, resp.status)
+            return None
+
+        raw_body = resp.read().decode("utf-8")
+        parsed: object = json.loads(raw_body)
+        if not isinstance(parsed, dict):
+            logger.warning("OMDB %s returned a non-object response", label)
+            return None
+        body = cast(dict[str, object], parsed)
+
+        # OMDB returns {"Response": "False", "Error": "..."} on failure
+        if body.get("Response") == "False":
+            err = str(body.get("Error", "unknown error"))
+            _raise_if_quota_error(err, label)
+            if _is_invalid_api_key_error(err):
+                logger.warning("OMDB invalid API key for %r: %s", label, err)
+                return None
+            logger.warning("OMDB %s — %s", label, err)
+            return None
+
+        return body
+    except OmdbQuotaExceeded:
+        raise
+    except HTTPError as exc:
+        raw = b""
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+        err = _extract_error_message(raw)
+        if err is not None:
+            _raise_if_quota_error(err, label)
+            if _is_invalid_api_key_error(err):
+                logger.warning("OMDB invalid API key for %r: %s", label, err)
+                return None
+        logger.warning("OMDB %s returned HTTP %s", label, exc.code)
+        return None
+    except URLError:
+        logger.exception(
+            "OMDB request for %r — network error (check internet / proxy / firewall)",
+            label,
+        )
+        return None
+    except Exception:
+        logger.exception("OMDB request for %r failed", label)
+        return None
+
+
 def _omdb_get(
     title: str,
     year: int | None,
@@ -455,44 +648,18 @@ def _omdb_get(
     or ``"episode"``.  When ``None``, no type filter is sent.
 
     Returns the parsed JSON body on success, or ``None`` on error.
+    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted.
     """
-    try:
-        params: dict[str, str] = {"apikey": api_key}
-        if exact:
-            params["t"] = title
-        else:
-            params["s"] = title
-        if year is not None:
-            params["y"] = str(year)
-        if type_ is not None:
-            params["type"] = type_
-
-        url = f"{OMDB_API_BASE}/?{urlencode(params)}"
-        req = Request(url, headers={"Accept": "application/json"})
-        resp = urlopen(req, timeout=10)
-
-        if resp.status != 200:
-            logger.warning("OMDB %s returned %s", title, resp.status)
-            return None
-
-        body: dict[str, object] = json.loads(resp.read().decode("utf-8"))
-
-        # OMDB returns {"Response": "False", "Error": "..."} on failure
-        if body.get("Response") == "False":
-            err = body.get("Error", "unknown error")
-            logger.warning("OMDB %s — %s", title, err)
-            return None
-
-        return body
-    except URLError:
-        logger.exception(
-            "OMDB request for %r — network error (check internet / proxy / firewall)",
-            title,
-        )
-        return None
-    except Exception:
-        logger.exception("OMDB request for %r failed", title)
-        return None
+    params: dict[str, str] = {"apikey": api_key}
+    if exact:
+        params["t"] = title
+    else:
+        params["s"] = title
+    if year is not None:
+        params["y"] = str(year)
+    if type_ is not None:
+        params["type"] = type_
+    return _omdb_request(params, title)
 
 
 def _omdb_get_by_imdb_id(
@@ -502,34 +669,10 @@ def _omdb_get_by_imdb_id(
     """Query OMDB by IMDb ID (``?i=`` parameter).
 
     Returns the parsed JSON body on success, or ``None`` on error.
+    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted.
     """
-    try:
-        params: dict[str, str] = {"apikey": api_key, "i": imdb_id}
-        url = f"{OMDB_API_BASE}/?{urlencode(params)}"
-        req = Request(url, headers={"Accept": "application/json"})
-        resp = urlopen(req, timeout=10)
-
-        if resp.status != 200:
-            logger.warning("OMDB i= lookup %s returned %s", imdb_id, resp.status)
-            return None
-
-        body: dict[str, object] = json.loads(resp.read().decode("utf-8"))
-
-        if body.get("Response") == "False":
-            err = body.get("Error", "unknown error")
-            logger.warning("OMDB i= lookup %s — %s", imdb_id, err)
-            return None
-
-        return body
-    except URLError:
-        logger.exception(
-            "OMDB i= lookup %r — network error (check internet / proxy / firewall)",
-            imdb_id,
-        )
-        return None
-    except Exception:
-        logger.exception("OMDB i= lookup %r failed", imdb_id)
-        return None
+    params: dict[str, str] = {"apikey": api_key, "i": imdb_id}
+    return _omdb_request(params, imdb_id)
 
 
 def _omdb_search(

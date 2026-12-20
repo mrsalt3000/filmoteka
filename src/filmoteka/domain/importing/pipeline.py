@@ -43,6 +43,8 @@ from filmoteka.infrastructure.filename_parser import parse_filename
 from filmoteka.infrastructure.library_config import LibraryConfig
 from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
+    OmdbQuotaExceeded,
+    OmdbSearchContext,
     detect_search_type,
     omdb_search_poster_v2,
 )
@@ -140,6 +142,7 @@ def run_import(
         # 3. Bridge — create catalog entries directly (no file copy).
         if progress is not None:
             progress.start_bridge(len(to_bridge))
+        omdb_context = OmdbSearchContext()
         cancelled = False
         for idx, c in enumerate(to_bridge):
             if should_stop_fn is not None and should_stop_fn():
@@ -150,7 +153,7 @@ def run_import(
             if progress is not None:
                 progress.set_current_file(c.file_path)
             try:
-                created = _bridge_to_catalog(c, db, report)
+                created = _bridge_to_catalog(c, db, report, omdb_context)
                 if created:
                     report.files_indexed += 1
                     report.films_created += 1
@@ -173,13 +176,18 @@ def run_import(
 
 
 def _bridge_to_catalog(
-    candidate: ImportCandidate, db: Session, report: ImportReport
+    candidate: ImportCandidate,
+    db: Session,
+    report: ImportReport,
+    context: OmdbSearchContext | None = None,
 ) -> bool:
     """Bridge a probed candidate into the catalog (Film → Edition → MediaFile).
 
     Returns ``True`` if a new MediaFile was created, ``False`` if the
     file was skipped (path or content duplicate).
     """
+    if context is None:
+        context = OmdbSearchContext()
     parsed = parse_filename(Path(candidate.file_path))
 
     # --- Series lookup (for TV episodes) ---
@@ -267,16 +275,31 @@ def _bridge_to_catalog(
     # --- Poster enrichment via OMDB v2 (type-aware, best-effort) ---
     poster_found = False
     if film.poster_url is None and settings.omdb_api_key:
-        for poster_title in poster_titles:
-            cleaned = CleanedTitle(poster_title, parsed.year)
-            result = omdb_search_poster_v2(
-                cleaned, settings.omdb_api_key, type_=content_type,
-            )
-            if result is not None:
-                film.poster_url, film.poster_source = result
-                poster_found = True
-                cache_poster("film", film.id, film.poster_url)
-                break
+        if context.quota_exhausted:
+            report.posters_skipped += 1
+        else:
+            try:
+                for poster_title in poster_titles:
+                    cleaned = CleanedTitle(poster_title, parsed.year)
+                    result = omdb_search_poster_v2(
+                        cleaned,
+                        settings.omdb_api_key,
+                        type_=content_type,
+                        context=context,
+                    )
+                    if result is not None:
+                        film.poster_url, film.poster_source = result
+                        poster_found = True
+                        report.posters_found += 1
+                        cache_poster("film", film.id, film.poster_url)
+                        break
+            except OmdbQuotaExceeded as exc:
+                context.mark_quota_exhausted()
+                report.poster_quota_exhausted = True
+                _logger.debug(
+                    "OMDB quota exhausted during import — skipping remaining posters: %s",
+                    exc,
+                )
 
     # --- Metadata quality: upgrade if OMDB found a poster ---
     if settings.omdb_api_key:
@@ -573,6 +596,9 @@ class ImportReport:
         films_created: int = 0,
         duplicates_skipped: int = 0,
         errors: list[str] | None = None,
+        posters_found: int = 0,
+        poster_quota_exhausted: bool = False,
+        posters_skipped: int = 0,
     ) -> None:
         self.files_found = files_found
         self.files_probed = files_probed
@@ -580,6 +606,9 @@ class ImportReport:
         self.films_created = films_created
         self.duplicates_skipped = duplicates_skipped
         self.errors = errors or []
+        self.posters_found = posters_found
+        self.poster_quota_exhausted = poster_quota_exhausted
+        self.posters_skipped = posters_skipped
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -589,4 +618,7 @@ class ImportReport:
             "films_created": self.films_created,
             "duplicates_skipped": self.duplicates_skipped,
             "errors": self.errors,
+            "posters_found": self.posters_found,
+            "poster_quota_exhausted": self.poster_quota_exhausted,
+            "posters_skipped": self.posters_skipped,
         }

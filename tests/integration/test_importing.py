@@ -798,6 +798,60 @@ class TestPipelineBridge:
         assert film.needs_review is False  # no OMDB key → no reason to flag
         assert film.poster_url is None
 
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_import_stops_omdb_after_quota(
+        self,
+        db_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """Quota on the 2nd film stops OMDB; films still get created."""
+        from filmoteka.domain.catalog.models import Film
+        from filmoteka.domain.importing.pipeline import run_import
+        from filmoteka.infrastructure.metadata_providers import OmdbQuotaExceeded
+
+        root = tmp_path
+        for name, year in [
+            ("Film A", 2001),
+            ("Film B", 2002),
+            ("Film C", 2003),
+            ("Film D", 2004),
+        ]:
+            (root / f"{name.replace(' ', '.')}.{year}.mkv").write_bytes(
+                f"unique-content-{name}".encode()
+            )
+        config = _make_config(root)
+
+        mock = MagicMock(side_effect=[
+            ("http://img/first.jpg", "omdb"),
+            OmdbQuotaExceeded("Request limit reached!"),
+        ])
+        with patch(
+            "filmoteka.domain.importing.pipeline._ffprobe_available",
+            return_value=False,
+        ), patch(
+            "filmoteka.domain.importing.pipeline.cache_poster",
+        ), patch(
+            "filmoteka.domain.importing.pipeline.omdb_search_poster_v2",
+            mock,
+        ):
+            report = run_import(config, db_session)
+
+        assert db_session.query(Film).count() == 4
+        assert report.films_created == 4
+        assert report.errors == []
+        assert mock.call_count == 2  # 1st found + 2nd quota; 3rd/4th skipped
+        assert report.posters_found == 1
+        assert report.poster_quota_exhausted is True
+        assert report.posters_skipped == 2
+
+        result = report.to_dict()
+        assert result["poster_quota_exhausted"] is True
+        assert result["posters_found"] == 1
+        assert result["posters_skipped"] == 2
+        assert len(db_session.query(Film).filter(
+            Film.poster_url.isnot(None)
+        ).all()) == 1
+
     # ── Dedup: film and edition matching ───────────────────────────
 
     def test_bridge_two_files_same_film_different_quality(

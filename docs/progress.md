@@ -3777,3 +3777,38 @@
   - `_scan_progress` не вытесняет старые записи; удалённый с диска pending-кандидат остаётся сиротой за старым run
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006
+
+## Task Report: POSTER-009 — 2026-12-20
+
+- Status: `done`
+- Summary: OMDB-клиент устойчив к исчерпанию квоты, кэширует ответы в пределах job'а и делает меньше запросов на фильм.
+  - `metadata_providers.py`: `OmdbQuotaExceeded` для HTTP 401 / ответа с `Error: Request limit reached!` (один WARNING без трейсбека); `Invalid API key!` отличается (WARNING, `None`, не предохранитель); сетевые ошибки — как раньше; общий `_omdb_request` для `?t=/?s=/?i=`.
+  - `OmdbSearchContext` (threading.Lock, кэш `(normalized_title, year, type)` → результат, включая negative; флаг `quota_exhausted`), локальный для job'а; `omdb_search_poster_v2(..., context=None)` обратно совместим; при quota помечает контекст и пробрасывает `OmdbQuotaExceeded`.
+  - Цепочка запросов сокращена: `exact (?t=) → search (?s=) (+ ?i=)`; финальный `?s=` без года/типа только при `type_ is None`. Промах: 3 запроса при `type=None`, 2 при конкретном типе.
+  - Импорт: `run_import` создаёт контекст, передаёт в `_bridge_to_catalog`; при quota фильм всё равно обрабатывается, `report.poster_quota_exhausted=True`, далее OMDB не вызывается; в `ImportReport`/`import_scan.result` — `posters_found`, `poster_quota_exhausted`, `posters_skipped`.
+  - `_run_fill_missing` / `_run_refresh_all`: свой контекст на запуск; при quota текущий и оставшиеся фильмы `skipped` без запросов к OMDB, job `completed`; в результате `quota_exhausted`, `skipped_due_to_quota`.
+- Changed files:
+  - `src/filmoteka/infrastructure/metadata_providers.py`
+  - `src/filmoteka/domain/importing/pipeline.py`
+  - `src/filmoteka/api/admin.py`
+  - `tests/unit/test_metadata_providers.py` (+8 unit)
+  - `tests/integration/test_importing.py` (+1 integration)
+  - `tests/integration/test_admin.py` (+2 integration)
+  - `agent-tasklist.md` (POSTER-009 marked [x], добавлены POSTER-009/010)
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 247 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_importing.py -q`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY из `.env`; с пустыми ключами 2 passed)
+  - `pytest tests/integration/test_admin.py -q`: 95 passed
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет
+  - Живой прогон (temp uvicorn :8036/:8037, temp БД, mock OMDB): quota `Request limit reached!` → 1 HTTP-запрос, 1 WARNING, job `completed` за <1 с, `quota_exhausted=true`, `skipped_due_to_quota=19` (из 20); кэш negative: 20 одинаковых названий → 2 запроса; импорт 5 файлов с quota → 5 фильмов созданы, `poster_quota_exhausted=true`, `posters_skipped=4`
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - `skipped_due_to_quota`/`posters_skipped` не включают фильм, на котором сработала квота (только последующие); семантику стоит задокументировать/поправить
+  - legacy `omdb_search_poster()` при квоте может бросить `OmdbQuotaExceeded` вопреки докстрингу (внутри src не вызывается)
+  - `_is_quota_error` ловит широкую подстроку `limit reached`; можно сузить до `request limit reached`
+  - UI не выводит `quota_exhausted` и не учитывает статус `skipped` в сводной строке poster-progress
+  - `GET /admin/recommendations/download` делает собственные запросы к OMDB без учёта квоты (вне задачи)
+  - Основной сервис на старом коде — перезапустить после доработок
+- Next task:
+  - POSTER-010 — Дозагрузка локального кэша постеров по сохранённым `poster_url`
