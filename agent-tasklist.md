@@ -2416,7 +2416,20 @@
 
   **Verify:** unit-тесты лимитера (memory/Redis); integration login 429.
 
-- [ ] **PROD-007** Авторизация контента и детские ограничения на всех маршрутах.
+- [x] **PROD-007** Авторизация контента и детские ограничения на всех маршрутах.
+
+  **Сделано (2026-12-20):** `domain/access/age.py` (единые правила возраста:
+  `child_max_age`, `is_age_allowed`, `age_rating_clause`); `require_content_user`
+  подключён к `/films`, `/films/{id}`, `/series`, `/series/{id}`,
+  `/series/{id}/episodes`, `/series/{id}/continue`, `/media/{id}/stream`,
+  `/media/{id}/adjacent`, `/posters/{kind}/{id}` (в production аноним получает
+  401 на весь контент); детские ограничения применены к карточке фильма,
+  списку/деталям/эпизодам/continue сериалов, stream/adjacent, watch/state,
+  watch/start, update_progress, states-by-film, continue, постерам;
+  в production обычный пользователь видит только basename `file_path` и
+  `needs_review=false`, админ — полные поля; update_progress проверяет
+  принадлежность события к media_id; + 15 интеграционных тестов
+  (`test_content_access.py`). См. docs/progress.md.
 
   **Scope:** зависимость доступа к контенту (в production вход обязателен для films,
   series, media, posters; в dev поведение сохраняется для тестов); детские ограничения

@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import Session, joinedload
 
-from filmoteka.api.auth import _get_current_user
+from filmoteka.api.auth import _get_current_user, require_content_user
 from filmoteka.api.dependencies import get_library_config
 from filmoteka.api.schemas.catalog import AdjacentEpisodeOut
 from filmoteka.api.schemas.watch import (
@@ -25,6 +25,7 @@ from filmoteka.api.schemas.watch import (
     WatchStartResponse,
     WatchStateResponse,
 )
+from filmoteka.domain.access.age import age_rating_clause, is_age_allowed
 from filmoteka.domain.access.models import User
 from filmoteka.domain.catalog.models import Film, MediaFile, MovieEdition
 from filmoteka.domain.watching.models import WatchEvent
@@ -54,6 +55,25 @@ _MIME_MAP: dict[str, str] = {
 def _mime_type(suffix: str) -> str:
     """Return the MIME type for a given file extension suffix."""
     return _MIME_MAP.get(suffix.lower(), "application/octet-stream")
+
+
+def _load_media_film(db: Session, media: MediaFile) -> Film | None:
+    edition = db.get(MovieEdition, media.edition_id)
+    if edition is None:
+        return None
+    return db.get(Film, edition.film_id)
+
+
+def _ensure_media_allowed(
+    db: Session, media: MediaFile, current_user: User | None
+) -> None:
+    """Hide media belonging to a film the child account may not see."""
+    film = _load_media_film(db, media)
+    if film is not None and not is_age_allowed(film.age_rating, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media file not found",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +127,7 @@ def _resolve_media_path(stored_path: str, library_root: Path) -> Path | None:
 def stream_media(
     media_id: int,
     request: Request,
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
     config: LibraryConfig = Depends(get_library_config),
 ) -> FileResponse | Response:
@@ -130,6 +151,7 @@ def stream_media(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Media file not found",
         )
+    _ensure_media_allowed(db, media, current_user)
 
     path = Path(media.file_path)
 
@@ -179,6 +201,7 @@ def stream_media(
 @router.get("/{media_id}/adjacent", response_model=AdjacentEpisodeOut)
 def adjacent_episode(
     media_id: int,
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
 ) -> AdjacentEpisodeOut:
     """Return the previous / next episode in the same series for a media file.
@@ -202,12 +225,17 @@ def adjacent_episode(
     film = db.get(Film, edition.film_id)
     if film is None or film.series_id is None:
         return AdjacentEpisodeOut()
+    if not is_age_allowed(film.age_rating, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media file not found",
+        )
 
     # Get series info
     series = film.series
 
     # Find all episode films in the same series + season, ordered
-    episode_films = (
+    episode_query = (
         db.query(Film)
         .options(
             joinedload(Film.editions).joinedload(MovieEdition.media_files),
@@ -217,9 +245,11 @@ def adjacent_episode(
             Film.season_number == film.season_number,
             Film.episode_number.isnot(None),
         )
-        .order_by(Film.episode_number)
-        .all()
     )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        episode_query = episode_query.filter(age_clause)
+    episode_films = episode_query.order_by(Film.episode_number).all()
 
     # Find current position
     prev_film = None
@@ -278,14 +308,17 @@ def watch_states_by_film(
         return FilmWatchStatesResponse(states={})
 
     # Fetch all films with their editions and media files in one query
-    films = (
+    films_query = (
         db.query(Film)
         .options(
             joinedload(Film.editions).joinedload(MovieEdition.media_files),
         )
         .filter(Film.id.in_(body.film_ids))
-        .all()
     )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        films_query = films_query.filter(age_clause)
+    films = films_query.all()
 
     # Collect media_file_id -> film_id mapping
     media_to_film: dict[int, int] = {}
@@ -380,6 +413,8 @@ def watch_continue(
         if not mf or not mf.edition or not mf.edition.film:
             continue
         film = mf.edition.film
+        if not is_age_allowed(film.age_rating, current_user):
+            continue
         if film.id in seen_film_ids:
             continue
         seen_film_ids.add(film.id)
@@ -409,6 +444,9 @@ def watch_state(
     If an unfinished ``WatchEvent`` exists, returns it with the last
     position so the client can offer resume.  No side effects.
     """
+    media = db.get(MediaFile, media_id)
+    if media is not None:
+        _ensure_media_allowed(db, media, current_user)
     event = (
         db.query(WatchEvent)
         .filter(
@@ -449,6 +487,7 @@ def start_watch(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Media file not found",
         )
+    _ensure_media_allowed(db, media, current_user)
 
     # Look for an existing unfinished watch event (resume).
     existing = (
@@ -497,7 +536,7 @@ def update_progress(
 ) -> dict[str, str]:
     """Update playback position for a watch event."""
     event = db.get(WatchEvent, watch_event_id)
-    if event is None:
+    if event is None or event.media_file_id != media_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Watch event not found",
@@ -507,6 +546,9 @@ def update_progress(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Watch event belongs to another user",
         )
+    media = db.get(MediaFile, media_id)
+    if media is not None:
+        _ensure_media_allowed(db, media, current_user)
 
     event.last_position = body.position
     db.commit()

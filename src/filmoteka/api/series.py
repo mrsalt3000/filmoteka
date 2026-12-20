@@ -18,7 +18,7 @@ from sqlalchemy import false as sa_false
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
-from filmoteka.api.auth import get_optional_current_user
+from filmoteka.api.auth import require_content_user
 from filmoteka.api.schemas.catalog import (
     EpisodeOut,
     SeasonGroup,
@@ -28,6 +28,7 @@ from filmoteka.api.schemas.catalog import (
     SeriesListItem,
     SeriesListResponse,
 )
+from filmoteka.domain.access.age import age_rating_clause, is_age_allowed
 from filmoteka.domain.access.models import User
 from filmoteka.domain.catalog.models import Film, MediaFile, MovieEdition, Series
 from filmoteka.domain.watching.models import WatchEvent
@@ -47,22 +48,34 @@ router = APIRouter(prefix="/series", tags=["series"])
 def list_series(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
 ) -> SeriesListResponse:
     """Return a paginated list of all series with episode counts."""
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+
     # Subquery: count films per series
-    ep_count = (
-        db.query(Film.series_id, func.count(Film.id).label("cnt"))
-        .filter(Film.series_id.isnot(None))
-        .group_by(Film.series_id)
-        .subquery()
+    ep_query = db.query(Film.series_id, func.count(Film.id).label("cnt")).filter(
+        Film.series_id.isnot(None)
     )
+    if age_clause is not None:
+        ep_query = ep_query.filter(age_clause)
+    ep_count = ep_query.group_by(Film.series_id).subquery()
 
-    total: int = db.query(Series).count()
+    total_query = db.query(Series)
+    rows_query = db.query(Series, ep_count.c.cnt).outerjoin(
+        ep_count, Series.id == ep_count.c.series_id
+    )
+    if age_clause is not None:
+        visible_series = db.query(Film.series_id).filter(
+            Film.series_id.isnot(None), age_clause
+        )
+        total_query = total_query.filter(Series.id.in_(visible_series))
+        rows_query = rows_query.filter(Series.id.in_(visible_series))
 
+    total: int = total_query.count()
     rows = (
-        db.query(Series, ep_count.c.cnt)
-        .outerjoin(ep_count, Series.id == ep_count.c.series_id)
+        rows_query
         .order_by(Series.title)
         .offset(skip)
         .limit(limit)
@@ -90,7 +103,11 @@ def list_series(
 
 
 @router.get("/{series_id}", response_model=SeriesDetailOut)
-def get_series(series_id: int, db: Session = Depends(get_db)) -> SeriesDetailOut:
+def get_series(
+    series_id: int,
+    current_user: User | None = Depends(require_content_user),
+    db: Session = Depends(get_db),
+) -> SeriesDetailOut:
     """Return series detail with episodes grouped by season."""
     series = (
         db.query(Series)
@@ -108,6 +125,15 @@ def get_series(series_id: int, db: Session = Depends(get_db)) -> SeriesDetailOut
             detail="Series not found",
         )
 
+    visible_films = [
+        f for f in series.films if is_age_allowed(f.age_rating, current_user)
+    ]
+    if not visible_films and series.films:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Series not found",
+        )
+
     # Helper to extract the first media ID from a Film's editions
     def _first_media_id(f: Film) -> int | None:
         for ed in f.editions:
@@ -117,7 +143,7 @@ def get_series(series_id: int, db: Session = Depends(get_db)) -> SeriesDetailOut
 
     # Group films by season_number (None → treat as season 0)
     by_season: dict[int, list[Film]] = defaultdict(list)
-    for f in series.films:
+    for f in visible_films:
         season = f.season_number if f.season_number is not None else 0
         by_season[season].append(f)
 
@@ -144,10 +170,10 @@ def get_series(series_id: int, db: Session = Depends(get_db)) -> SeriesDetailOut
         for ep in sg.episodes:
             ep_by_id[ep.id] = ep
 
-    for f in series.films:
-        ep = ep_by_id.get(f.id)
-        if ep is not None:
-            ep.media_id = _first_media_id(f)
+    for f in visible_films:
+        ep_obj = ep_by_id.get(f.id)
+        if ep_obj is not None:
+            ep_obj.media_id = _first_media_id(f)
 
     return SeriesDetailOut(
         id=series.id,
@@ -157,7 +183,7 @@ def get_series(series_id: int, db: Session = Depends(get_db)) -> SeriesDetailOut
         year_end=series.year_end,
         created_at=series.created_at,
         seasons=seasons,
-        episode_count=len(series.films),
+        episode_count=len(visible_films),
     )
 
 
@@ -172,6 +198,7 @@ def list_episodes(
     season: int | None = Query(None, ge=1),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
 ) -> SeriesEpisodesResponse:
     """Return paginated episodes for a series, optionally filtered by season."""
@@ -184,6 +211,9 @@ def list_episodes(
         )
 
     query = db.query(Film).filter(Film.series_id == series_id)
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        query = query.filter(age_clause)
     if season is not None:
         query = query.filter(Film.season_number == season)
 
@@ -213,7 +243,7 @@ def list_episodes(
 def series_continue(
     series_id: int,
     db: Session = Depends(get_db),
-    current_user: User | None = Depends(get_optional_current_user),
+    current_user: User | None = Depends(require_content_user),
 ) -> SeriesContinueOut:
     """Return the best episode to resume for the current user.
 
@@ -226,13 +256,16 @@ def series_continue(
         return SeriesContinueOut()
 
     # Get all media_file_ids for this series in one query
-    media_file_ids = (
+    media_query = (
         db.query(MediaFile.id)
         .join(MovieEdition, MediaFile.edition_id == MovieEdition.id)
         .join(Film, MovieEdition.film_id == Film.id)
         .filter(Film.series_id == series_id)
-        .scalar_subquery()
     )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        media_query = media_query.filter(age_clause)
+    media_file_ids = media_query.scalar_subquery()
 
     # Find the latest unfinished watch event on any of these media files
     event = (
@@ -256,7 +289,11 @@ def series_continue(
     if edition is None:
         return SeriesContinueOut()
     film = db.get(Film, edition.film_id)
-    if film is None or film.series_id != series_id:
+    if (
+        film is None
+        or film.series_id != series_id
+        or not is_age_allowed(film.age_rating, current_user)
+    ):
         return SeriesContinueOut()
 
     return SeriesContinueOut(

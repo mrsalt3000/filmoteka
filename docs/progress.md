@@ -4108,3 +4108,34 @@
   `tests/integration/test_rate_limit.py`, `agent-tasklist.md`, `docs/progress.md`.
 - Checks: `pytest tests/integration/test_rate_limit.py tests/integration/test_auth.py tests/integration/test_admin.py tests/unit/test_rate_limit.py -q` → 144 passed; `ruff` по изменённым файлам → clean; `mypy rate_limit/auth` → clean (в `users.py` только pre-existing mypy-ошибки); живой Redis-прогон — OK.
 - Next task: PROD-007 — авторизация контента и детские ограничения на всех маршрутах.
+
+## Task Report: PROD-007 — 2026-12-20
+
+- Status: `done`
+- Summary: авторизация контента, детские ограничения, скрытие внутренних полей.
+  - `domain/access/age.py`: `AGE_GROUP_MAX`, `AGE_RATING_VALUES`,
+    `child_max_age`, `is_age_allowed`, `age_rating_clause`; catalog/recommendations
+    используют общие правила (старые имена констант оставлены алиасами).
+  - `require_content_user` подключён к `/films`, `/films/{id}`, `/series`,
+    `/series/{id}`, `/series/{id}/episodes`, `/series/{id}/continue`,
+    `/media/{id}/stream`, `/media/{id}/adjacent`, `/posters/{kind}/{id}`;
+    в production аноним получает 401 до обращения к данным.
+  - Детские ограничения: карточка фильма (404), сериальный список/детали/
+    эпизоды/continue, stream, adjacent, watch/state, watch/start,
+    update_progress, states-by-film, watch/continue, постеры (404 для
+    недоступного фильма/сериала).
+  - `get_film`: в production не-админ получает только basename `file_path`
+    (вместо серверного пути) и `needs_review=false`; админ видит полные поля.
+  - `update_progress`: проверяет, что событие принадлежит указанному
+    `media_id` (иначе 404), помимо проверки владельца (403).
+  - Тесты: `tests/integration/test_content_access.py` — 15 тестов (production
+    401 на контент, изоляция путей/needs_review, детский фильтр фильмов,
+    сериалов, эпизодов, continue, stream, adjacent, watch, poster, чужая
+    история); `test_security.py` дополнен bootstrap-настройками prod-fixture.
+- Changed files: `src/filmoteka/domain/access/age.py`,
+  `src/filmoteka/api/catalog.py`, `src/filmoteka/api/series.py`,
+  `src/filmoteka/api/media.py`, `src/filmoteka/api/posters.py`,
+  `tests/integration/test_content_access.py`, `tests/integration/test_security.py`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Checks: `pytest tests/integration/test_content_access.py tests/integration/test_posters.py -q` → 28 passed; `pytest tests/integration/test_media.py tests/integration/test_users.py tests/integration/test_catalog.py -q` → 159 passed, 11 pre-existing FTS-search падений в `test_catalog.py`; `ruff` и `mypy` по новым/изменённым файлам → clean.
+- Next task: PROD-008 — многопользовательская конкурентность: пул БД, watch events, задачи.

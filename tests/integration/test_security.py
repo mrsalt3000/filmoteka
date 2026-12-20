@@ -31,6 +31,12 @@ def prod_client(
 ) -> Generator[TestClient, None, None]:
     monkeypatch.setattr(settings, "environment", "production")
     monkeypatch.setattr(settings, "allowed_hosts", "testserver,films.example.com")
+    monkeypatch.setattr(settings, "bootstrap_admin_username", "test_bootstrap_admin")
+    monkeypatch.setattr(
+        settings,
+        "bootstrap_admin_password",
+        "Very-strong-bootstrap-pass-123",
+    )
     app = create_app()
     app.dependency_overrides[get_db] = lambda: db_session
     with TestClient(app, base_url="https://testserver") as c:

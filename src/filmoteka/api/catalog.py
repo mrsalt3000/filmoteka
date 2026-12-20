@@ -9,10 +9,10 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import false as sa_false
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
-from filmoteka.api.auth import get_optional_current_user
+from filmoteka.api.auth import require_content_user
 from filmoteka.api.schemas.catalog import (
     EditionOut,
     FilmDetailOut,
@@ -22,6 +22,13 @@ from filmoteka.api.schemas.catalog import (
     MediaFileOut,
     PersonOut,
 )
+from filmoteka.domain.access.age import (
+    AGE_GROUP_MAX as _AGE_GROUP_MAX,
+)
+from filmoteka.domain.access.age import (
+    AGE_RATING_VALUES as _AGE_RATING_VALUES,
+)
+from filmoteka.domain.access.age import age_rating_clause, is_age_allowed
 from filmoteka.domain.access.models import User, UserFilmBlacklist
 from filmoteka.domain.catalog.models import (
     Film,
@@ -33,6 +40,7 @@ from filmoteka.domain.catalog.models import (
 )
 from filmoteka.domain.watching.models import WatchEvent
 from filmoteka.infrastructure.database import get_db
+from filmoteka.infrastructure.settings import settings
 
 router = APIRouter(prefix="/films", tags=["catalog"])
 
@@ -62,19 +70,8 @@ def _min_height(resolution: str) -> int | None:
     return _RESOLUTION_MAP.get(resolution.strip().lower())
 
 
-_AGE_GROUP_MAX: dict[str, int] = {
-    "0_6": 6,
-    "7_12": 12,
-    "13_17": 16,
-}
-
-_AGE_RATING_VALUES: dict[str, int] = {
-    "0+": 0,
-    "6+": 6,
-    "12+": 12,
-    "16+": 16,
-    "18+": 18,
-}
+_AGE_GROUP_MAX = _AGE_GROUP_MAX  # re-exported for existing callers/tests
+_AGE_RATING_VALUES = _AGE_RATING_VALUES
 
 
 @router.get("", response_model=FilmListResponse)
@@ -93,7 +90,7 @@ def list_films(
     audio_lang: str | None = Query(None, min_length=1),
     subtitle_lang: str | None = Query(None, min_length=1),
     include_family: bool = Query(False),
-    current_user: User | None = Depends(get_optional_current_user),
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
 ) -> FilmListResponse:
     """Return a paginated list of films, optionally filtered by year range,
@@ -180,23 +177,9 @@ def list_films(
 
     # ── Child-restriction: age-rating filter ──────────────────────
 
-    is_child = (
-        current_user is not None
-        and current_user.role == "child"
-        and current_user.age_group is not None
-    )
-    if is_child:
-        max_age = _AGE_GROUP_MAX.get(current_user.age_group)  # type: ignore[union-attr]
-        if max_age is not None:
-            allowed_ratings = [
-                r for r, v in _AGE_RATING_VALUES.items() if v <= max_age
-            ]
-            query = query.filter(
-                or_(
-                    Film.age_rating.is_(None),
-                    Film.age_rating.in_(allowed_ratings),
-                )
-            )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        query = query.filter(age_clause)
 
     # ── Blacklist: exclude films the user has blacklisted ────────
 
@@ -277,6 +260,7 @@ def _dedup_tr_media(media_files: Sequence[MediaFile]) -> list[MediaFile]:
 @router.get("/{film_id}", response_model=FilmDetailOut)
 def get_film(
     film_id: int,
+    current_user: User | None = Depends(require_content_user),
     db: Session = Depends(get_db),
 ) -> FilmDetailOut:
     """Return detailed film card with genres, persons, editions, and media files."""
@@ -289,11 +273,14 @@ def get_film(
         .filter(Film.id == film_id)
         .one_or_none()
     )
-    if film is None:
+    if film is None or not is_age_allowed(film.age_rating, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Film not found",
         )
+
+    is_admin = current_user is not None and current_user.role == "admin"
+    hide_internal = settings.is_production and not is_admin
 
     # Persons with roles from the association table.
     rows = (
@@ -316,7 +303,7 @@ def get_film(
         description=film.description,
         age_rating=film.age_rating,
         is_family_video=film.is_family_video,
-        needs_review=film.needs_review,
+        needs_review=False if hide_internal else film.needs_review,
         created_at=film.created_at,
         genres=[GenreOut.model_validate(g) for g in film.genres],
         persons=persons,
@@ -327,7 +314,20 @@ def get_film(
                 quality=e.quality,
                 language=e.language,
                 media_files=[
-                    MediaFileOut.model_validate(m)
+                    MediaFileOut(
+                        id=m.id,
+                        file_path=(
+                            Path(m.file_path).name
+                            if hide_internal
+                            else m.file_path
+                        ),
+                        media_alias=m.media_alias,
+                        file_size=m.file_size,
+                        duration_secs=m.duration_secs,
+                        width=m.width,
+                        height=m.height,
+                        codec=m.codec,
+                    )
                     for m in _dedup_tr_media(e.media_files)
                 ],
             )
