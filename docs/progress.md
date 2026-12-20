@@ -3738,3 +3738,42 @@
   - Полный скан 3368 файлов долгий (только обход занял ~2 мин; дальше ffprobe и внешние API)
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006
+
+## Task Report: IMPORT-001 — 2026-12-20
+
+- Status: `done`
+- Summary: Сканирование библиотеки теперь показывает процент завершения по фазам и не теряет кандидатов при отмене.
+  - Новый `domain/importing/progress.py`: `ImportProgress` (потокобезопасный трекер фаз `scan → probe → bridge`, единая монотонная шкала units: probe 0–50%, bridge 50–100%), `compute_percent(processed, total, completed=False)` — `floor(100*processed/total)`, `total<=0` без деления на ноль, `999/1000 → 99%`, завершение → ровно 100%; `format_progress`.
+  - `scan.py`: optional-callback `on_file` для текущего файла в фазе scan; `probe_candidates(..., should_stop_fn=None, on_progress=None) -> bool` — отмена и прогресс в probe (обратно совместимо); `scan_downloads` подхватывает незавершённых кандидатов `pending`/`probed` (файл есть на диске) и перепривязывает их к новому `ImportRun` без дублей.
+  - `pipeline.run_import(..., progress=None)`: промежуточные `db.commit()` после scan и probe, финальный commit после bridge; отмена в probe останавливает пайплайн до bridge; при исключении `progress.finish(completed=False)`; кандидат, обработанный bridge (включая дубли), помечается `imported`.
+  - `domain/tasks/worker.py`: `run_background_job(..., on_job_created=None)` — регистрация прогресса до старта потока (устранена гонка job_id).
+  - `api/schemas/jobs.py` + `api/admin.py`: в `JobStatusResponse` добавлено `progress: dict | None`; `GET /admin/jobs/{job_id}` отдаёт in-memory снапшот `_scan_progress` под lock; `_active_scan_job_id` сбрасывается только владельцем; снапшот отменённого job не стирается.
+  - `static/index.html`: в `#scan-report` прогресс-бар и строка «этап · N of M · xx% · файл»; `pollJob(jobId, onUpdate, opts)` — для `runScan` без 20-минутного лимита (`maxIterations: null`), остальные вызовы с прежним дефолтом 600; fallback при `progress == null` (старый бэкенд/job #3) без ошибок; на завершении ровно 100% + отчёт; при отмене/ошибке статус и фактический прогресс.
+- Changed files:
+  - `src/filmoteka/domain/importing/progress.py` (новый)
+  - `src/filmoteka/domain/importing/scan.py`
+  - `src/filmoteka/domain/importing/pipeline.py`
+  - `src/filmoteka/domain/tasks/worker.py`
+  - `src/filmoteka/api/admin.py`
+  - `src/filmoteka/api/schemas/jobs.py`
+  - `src/filmoteka/static/index.html`
+  - `tests/unit/test_import_progress.py` (новый, 22 теста)
+  - `tests/integration/test_import_progress.py` (новый, 6 тестов)
+  - `tests/integration/test_admin.py` (+3 теста, сброс `_active_scan_job_id`)
+  - `tests/integration/test_importing.py` (обновлены под возобновление кандидатов, +1 тест)
+  - `agent-tasklist.md` (IMPORT-001 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 239 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_import_progress.py -q`: 6 passed; `test_admin.py`: 93 passed; `test_importing.py`: 37 passed, 2 failed (pre-existing, реальный OMDB_API_KEY из `.env`; с пустыми ключами 2 passed)
+  - ruff по изменённым/новым файлам: clean; mypy src: 57 pre-existing, новых нет; `node --check` inline JS: OK
+  - Живые прогоны на временном uvicorn/БД (главный сервис и job #3 не трогались): обычный скан 15 файлов → монотонный прогресс 0→100%, итог 15/15/15; cancel в probe на 105 файлах → cancelled (3 probed, 102 pending), повторный скан → 105 проиндексировано, дублей 0, третий скан → files_found=0, 100%; удалённый с файла pending-кандидат не возобновляется
+  - Первая приёмка REJECTED (B1: pollJob таймаут 20 мин; B2: потеря кандидатов после отмены) → исправлено → повторная приёмка ACCEPTED
+  - Main job #3 продолжал работать (`filmoteka.service` active, PID 73999, job #3 running) — код проверялся на отдельных временных стендах
+- Known issues / хвосты (неблокирующие, от приёмки):
+  - N1: `N из M` показывает счётчики текущей фазы (`processed_files/total_files`), а `percent` считается по единой шкале units (probe 0–50%, bridge 50–100%) — числа могут выглядеть рассогласованно
+  - N2: при 0 файлов финальная строка `Scanning · searching folder… · 100%`; при последнем кандидате bridge 100% виден ещё до смены статуса на completed (~40 мс)
+  - N4: отмена в фазе `scan` не проверяется (срабатывает после обхода каталога, до ~2 мин)
+  - `_scan_progress` не вытесняет старые записи; удалённый с диска pending-кандидат остаётся сиротой за старым run
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006

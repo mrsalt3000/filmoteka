@@ -118,26 +118,43 @@ class TestScanDownloads:
 class TestScanIdempotent:
     """scan_downloads — repeated calls must not create duplicates."""
 
-    def test_second_scan_creates_no_new_candidates(
+    def test_second_scan_resumes_pending_candidate_without_duplicates(
         self, db_session: Session, tmp_path: Path
     ) -> None:
         (tmp_path / "film.mp4").touch()
         config = _make_config(tmp_path)
 
-        # First scan
+        # First scan leaves the candidate pending (unfinished import).
         run1 = scan_downloads(config, db_session)
         assert run1.file_count == 1
 
-        # Second scan — same files, should find nothing new
+        # Second scan — the unfinished candidate is re-attached to the new
+        # run, not duplicated and not left behind.
+        run2 = scan_downloads(config, db_session)
+        assert run2.file_count == 1
+
+        candidates = db_session.query(ImportCandidate).all()
+        assert len(candidates) == 1
+        assert candidates[0].import_run_id == run2.id
+
+    def test_second_scan_skips_imported_candidates(
+        self, db_session: Session, tmp_path: Path
+    ) -> None:
+        (tmp_path / "film.mp4").touch()
+        config = _make_config(tmp_path)
+
+        run1 = scan_downloads(config, db_session)
+        c = (
+            db_session.query(ImportCandidate)
+            .filter(ImportCandidate.import_run_id == run1.id)
+            .one()
+        )
+        c.status = CANDIDATE_IMPORTED
+        db_session.flush()
+
         run2 = scan_downloads(config, db_session)
         assert run2.file_count == 0
-
-        # Total candidates should still be 1
-        total = (
-            db_session.query(ImportCandidate)
-            .count()
-        )
-        assert total == 1
+        assert db_session.query(ImportCandidate).count() == 1
 
     def test_scan_after_error_allows_retry(
         self, db_session: Session, tmp_path: Path
@@ -181,13 +198,20 @@ class TestScanIdempotent:
         (tmp_path / "new_film.mkv").touch()
 
         run2 = scan_downloads(config, db_session)
-        assert run2.file_count == 1  # only the new file
+        # The pending candidate is resumed plus the new file is created.
+        assert run2.file_count == 2
 
         total = (
             db_session.query(ImportCandidate)
             .count()
         )
-        assert total == 2  # 1 from first run + 1 from second
+        assert total == 2  # resumed + new, no duplicates
+        assert (
+            db_session.query(ImportCandidate)
+            .filter(ImportCandidate.import_run_id == run2.id)
+            .count()
+            == 2
+        )
 
 
 class TestProbeCandidates:

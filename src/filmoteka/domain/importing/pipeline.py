@@ -32,6 +32,7 @@ from filmoteka.domain.importing.models import (
     CANDIDATE_PROBED,
     ImportCandidate,
 )
+from filmoteka.domain.importing.progress import ImportProgress
 from filmoteka.domain.importing.scan import probe_candidates, scan_downloads
 from filmoteka.infrastructure.deepseek_provider import (
     DeepSeekEnrichmentResult,
@@ -60,64 +61,115 @@ def run_import(
     config: LibraryConfig,
     db: Session,
     should_stop_fn: Callable[[], bool] | None = None,
+    progress: ImportProgress | None = None,
 ) -> ImportReport:
     """Run the import pipeline: scan → probe → bridge (no file copying).
 
     Files are indexed in-place from ``config.paths.target_root``.
     Catalog entries (Film, MovieEdition, MediaFile) are created directly.
 
-    If *should_stop_fn* is provided, it is called before bridging each
-    candidate.  When it returns ``True`` the loop early-exits, leaving
-    remaining candidates unprocessed.
+    If *should_stop_fn* is provided, it is called before probing/bridging
+    each candidate.  When it returns ``True`` the current loop early-exits,
+    leaving remaining candidates unprocessed.
+
+    If *progress* is provided, phase/file progress is written to it.  The
+    database is committed after the long scan and probe phases so that
+    candidates and probe results survive an error or cancellation; the
+    bridge loop commits at the end as before.
     """
-    # 1. Scan — discover new files in the library directory
-    run = scan_downloads(config, db)
-    db.refresh(run)
+    # 1. Scan — discover new files (and resume unfinished candidates)
+    if progress is not None:
+        progress.start_scan()
+    try:
+        run = scan_downloads(
+            config,
+            db,
+            on_file=progress.scan_file if progress is not None else None,
+        )
+        # Persist the run and its pending candidates before the long phases.
+        db.commit()
+        db.refresh(run)
 
-    report = ImportReport(
-        files_found=run.file_count,
-    )
+        report = ImportReport(
+            files_found=run.file_count,
+        )
+        if progress is not None:
+            progress.scan_finished(run.file_count)
 
-    candidates: list[ImportCandidate] = (
-        db.query(ImportCandidate)
-        .filter(ImportCandidate.import_run_id == run.id)
-        .all()
-    )
+        candidates: list[ImportCandidate] = (
+            db.query(ImportCandidate)
+            .filter(ImportCandidate.import_run_id == run.id)
+            .all()
+        )
 
-    if not candidates:
-        return report
+        if not candidates:
+            if progress is not None:
+                progress.finish(completed=True)
+            return report
 
-    # 2. Probe — run ffprobe on all pending candidates (best-effort).
-    # If ffprobe is not available (e.g. Windows without ffmpeg), skip.
-    if _ffprobe_available():
-        probe_candidates(candidates, db)
-        for c in candidates:
-            db.refresh(c)
+        # 2. Probe — run ffprobe on all pending candidates (best-effort).
+        # If ffprobe is not available (e.g. Windows without ffmpeg), skip.
+        if _ffprobe_available():
+            if progress is not None:
+                progress.start_probe(len(candidates))
+            probe_completed = probe_candidates(
+                candidates,
+                db,
+                should_stop_fn=should_stop_fn,
+                on_progress=progress.probe_progress if progress is not None else None,
+            )
+            # Persist probe results even if the run is later cancelled/fails.
+            db.commit()
+            for c in candidates:
+                db.refresh(c)
 
-    probed = [c for c in candidates if c.status == CANDIDATE_PROBED]
-    report.files_probed = len(probed)
+            probed = [c for c in candidates if c.status == CANDIDATE_PROBED]
+            report.files_probed = len(probed)
 
-    # Candidates to bridge: probed ones, or pending ones if probe didn't run.
-    to_bridge = probed or [c for c in candidates if c.status == CANDIDATE_PENDING]
+            if not probe_completed:
+                if progress is not None:
+                    progress.finish(completed=False)
+                return report
+        else:
+            probed = [c for c in candidates if c.status == CANDIDATE_PROBED]
+            report.files_probed = len(probed)
 
-    # 3. Bridge — create catalog entries directly (no file copy).
-    for c in to_bridge:
-        if should_stop_fn is not None and should_stop_fn():
-            _logger.info("Import cancelled — stopping after candidate %d/%d",
-                         to_bridge.index(c) + 1, len(to_bridge))
-            break
-        try:
-            created = _bridge_to_catalog(c, db, report)
-            if created:
+        # Candidates to bridge: probed ones, or pending ones if probe didn't run.
+        to_bridge = probed or [c for c in candidates if c.status == CANDIDATE_PENDING]
+
+        # 3. Bridge — create catalog entries directly (no file copy).
+        if progress is not None:
+            progress.start_bridge(len(to_bridge))
+        cancelled = False
+        for idx, c in enumerate(to_bridge):
+            if should_stop_fn is not None and should_stop_fn():
+                _logger.info("Import cancelled — stopping after candidate %d/%d",
+                             idx, len(to_bridge))
+                cancelled = True
+                break
+            if progress is not None:
+                progress.set_current_file(c.file_path)
+            try:
+                created = _bridge_to_catalog(c, db, report)
+                if created:
+                    report.files_indexed += 1
+                    report.films_created += 1
+                # Mark handled candidates (including deduplicated duplicates)
+                # as imported so they are not resumed on the next scan.
                 c.status = CANDIDATE_IMPORTED
-                report.files_indexed += 1
-                report.films_created += 1
-        except Exception as exc:
-            report.errors.append(f"bridge failed for {c.file_path}: {exc}")
-            continue
+            except Exception as exc:
+                report.errors.append(f"bridge failed for {c.file_path}: {exc}")
+            if progress is not None:
+                progress.advance_bridge()
 
-    db.commit()
-    return report
+        db.commit()
+        if progress is not None:
+            progress.finish(completed=not cancelled)
+        return report
+    except Exception:
+        if progress is not None:
+            progress.finish(completed=False)
+        raise
 
 
 def _bridge_to_catalog(

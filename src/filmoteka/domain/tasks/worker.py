@@ -43,6 +43,7 @@ def run_background_job(
     fn: Callable[..., dict | None],
     *args: object,
     session_factory: type = SessionLocal,
+    on_job_created: Callable[[int], None] | None = None,
     **kwargs: object,
 ) -> BackgroundJob:
     """Create a ``BackgroundJob`` record and run *fn* in a daemon thread.
@@ -56,6 +57,8 @@ def run_background_job(
     and honours the ``cancelled`` status instead of overwriting it.
 
     *session_factory* is used to create DB sessions (default ``SessionLocal``).
+    *on_job_created*, when provided, is called with the new job id before the
+    worker thread is started (so callers can register job-scoped state).
 
     Returns the job record (already flushed to DB).
     """
@@ -68,6 +71,9 @@ def run_background_job(
         job_id = job.id
     finally:
         db.close()
+
+    if on_job_created is not None:
+        on_job_created(job_id)
 
     def _run() -> None:
         job_db = session_factory()

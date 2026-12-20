@@ -62,6 +62,7 @@ from filmoteka.domain.catalog.models import (
     film_person,
 )
 from filmoteka.domain.importing.pipeline import run_import
+from filmoteka.domain.importing.progress import ImportProgress, format_progress
 from filmoteka.domain.tasks.models import (
     JOB_CANCELLED,
     JOB_COMPLETED,
@@ -103,20 +104,39 @@ def admin_health(
 # ---------------------------------------------------------------------------
 
 
+def _get_scan_progress(job_id: int) -> dict[str, object] | None:
+    """Return the in-memory scan progress snapshot for *job_id*, if any."""
+    with _scan_progress_lock:
+        tracker = _scan_progress.get(job_id)
+        if tracker is None:
+            return None
+        return tracker.snapshot()
+
+
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
 def get_job_status(
     job_id: int,
     current_user: User = Depends(require_role("admin")),
     db: Session = Depends(get_db),
-) -> BackgroundJob:
-    """Return the status and result of a background job."""
+) -> JobStatusResponse:
+    """Return the status, result and (for scans) progress of a background job."""
     job = db.get(BackgroundJob, job_id)
     if job is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job not found",
         )
-    return job
+    return JobStatusResponse(
+        id=job.id,
+        type=job.type,
+        status=job.status,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        completed_at=job.completed_at,
+        error=job.error,
+        result=job.result,
+        progress=_get_scan_progress(job_id),
+    )
 
 
 @router.get("/jobs", response_model=JobListResponse)
@@ -611,24 +631,51 @@ def import_scan(
                 detail="A scan is already in progress",
             )
 
-    job = run_background_job(
-        "import_scan", _run_import_job, config,
+    progress = ImportProgress()
+    job_id_box: list[int] = []
+
+    def _register_scan_progress(job_id: int) -> None:
+        global _active_scan_job_id  # noqa: PLW0603
+        job_id_box.append(job_id)
+        _active_scan_job_id = job_id
+        with _scan_progress_lock:
+            _scan_progress[job_id] = progress
+
+    run_background_job(
+        "import_scan", _run_import_job, config, progress, job_id_box,
         session_factory=_background_session_factory,
+        on_job_created=_register_scan_progress,
     )
-    _active_scan_job_id = job.id
-    return {"job_id": job.id, "status": "pending", "type": "import_scan"}
+    job_id = job_id_box[0] if job_id_box else _active_scan_job_id
+    return {"job_id": job_id, "status": "pending", "type": "import_scan"}
 
 
-def _run_import_job(config: LibraryConfig) -> dict | None:
+def _run_import_job(
+    config: LibraryConfig,
+    progress: ImportProgress | None = None,
+    job_id_box: list[int] | None = None,
+) -> dict | None:
     """Run import pipeline and return the import report dict."""
     global _active_scan_job_id  # noqa: PLW0603
-    job_id = _active_scan_job_id or 0
+    job_id = job_id_box[0] if job_id_box else (_active_scan_job_id or 0)
     db = SessionLocal()
     try:
-        report = run_import(config, db, should_stop_fn=lambda: should_stop(job_id, SessionLocal))
+        report = run_import(
+            config,
+            db,
+            should_stop_fn=lambda: should_stop(job_id, SessionLocal),
+            progress=progress,
+        )
+        if progress is not None:
+            _logger.info(
+                "import_scan job %d finished: %s",
+                job_id,
+                format_progress(progress.snapshot()),
+            )
         return report.to_dict()
     finally:
-        _active_scan_job_id = None
+        if _active_scan_job_id == job_id:
+            _active_scan_job_id = None
         db.close()
 
 
@@ -1343,6 +1390,8 @@ _alias_progress: dict[int, list[AliasFileStatus]] = {}
 _active_alias_job_id: int | None = None
 _alias_lock = threading.Lock()
 _active_scan_job_id: int | None = None
+_scan_progress: dict[int, ImportProgress] = {}
+_scan_progress_lock = threading.Lock()
 
 
 @router.post("/alias/{media_id}/reset")

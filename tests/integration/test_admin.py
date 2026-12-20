@@ -216,6 +216,109 @@ class TestAdminImportScan:
         assert resp.status_code == 401
 
 
+class TestAdminImportScanProgress:
+    """GET /admin/jobs/{id} — scan progress attachment."""
+
+    def test_job_status_returns_scan_progress(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        from filmoteka.api import admin as admin_module
+        from filmoteka.domain.importing.progress import ImportProgress
+        from filmoteka.domain.tasks.models import BackgroundJob
+
+        token = _create_admin_token(client, db_session, "scan_progress_admin")
+        job = BackgroundJob(type="import_scan", status="running")
+        db_session.add(job)
+        db_session.commit()
+
+        progress = ImportProgress()
+        progress.start_scan()
+        progress.scan_finished(4)
+        progress.start_probe(4)
+        progress.probe_progress(2, "/media/library/Test.Movie.2020.mkv")
+        with admin_module._scan_progress_lock:
+            admin_module._scan_progress[job.id] = progress
+
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            resp = client.get(f"/admin/jobs/{job.id}", headers=headers)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["progress"] == {
+                "total_files": 4,
+                "processed_files": 2,
+                "current_phase": "probe",
+                "current_file": "/media/library/Test.Movie.2020.mkv",
+                "percent": 25,
+            }
+
+            progress.probe_progress(4, None)
+            second = client.get(f"/admin/jobs/{job.id}", headers=headers).json()
+            assert second["progress"]["processed_files"] == 4
+            assert second["progress"]["percent"] == 50
+
+            progress.finish(completed=True)
+            final = client.get(f"/admin/jobs/{job.id}", headers=headers).json()
+            assert final["progress"]["percent"] == 100
+        finally:
+            with admin_module._scan_progress_lock:
+                admin_module._scan_progress.pop(job.id, None)
+
+    def test_job_status_progress_null_without_tracker(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        from filmoteka.domain.tasks.models import BackgroundJob
+
+        token = _create_admin_token(client, db_session, "scan_progress_none")
+        job = BackgroundJob(type="test", status="completed")
+        db_session.add(job)
+        db_session.commit()
+
+        resp = client.get(
+            f"/admin/jobs/{job.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["progress"] is None
+
+    def test_scan_endpoint_registers_progress_entry(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        import threading
+
+        from filmoteka.api import admin as admin_module
+
+        token = _create_admin_token(client, db_session, "scan_progress_reg")
+        finished = threading.Event()
+
+        def fake_run(*_args: object, **_kwargs: object) -> dict[str, object]:
+            finished.set()
+            return {"files_found": 0}
+
+        with patch.object(admin_module, "_run_import_job", side_effect=fake_run):
+            resp = client.post(
+                "/admin/import/scan",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 202
+        assert finished.wait(timeout=5)
+        job_id = resp.json()["job_id"]
+
+        try:
+            with admin_module._scan_progress_lock:
+                tracker = admin_module._scan_progress.get(job_id)
+            assert tracker is not None
+            snap = tracker.snapshot()
+            assert snap["current_phase"] == "scan"
+            assert snap["total_files"] == 0
+            assert 0 <= int(snap["percent"]) <= 100  # type: ignore[call-overload]
+        finally:
+            with admin_module._scan_progress_lock:
+                admin_module._scan_progress.pop(job_id, None)
+            if admin_module._active_scan_job_id == job_id:
+                admin_module._active_scan_job_id = None
+
+
 def _get_user_id(db_session: Session, username: str) -> int:
     result = db_session.execute(
         text("SELECT id FROM users WHERE username = :name"),

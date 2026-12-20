@@ -150,6 +150,11 @@ body.dark .film-card .series-badge { background: rgba(0,0,0,.7); }
 .admin-page .scan-stop-btn { background: #c0392b; margin-left: .5rem; }
 .admin-page .scan-stop-btn:hover { background: #a93226; opacity: .9; }
 .admin-page .scan-warning { background: #fff3cd; color: #856404; padding: .75rem 1rem; border-radius: var(--radius); margin-top: .5rem; font-size: .9rem; }
+.admin-page .scan-progress { margin-top: 1rem; background: var(--surface); border-radius: var(--radius); padding: 1rem 1.25rem; }
+.admin-page .scan-progress-line { font-size: .9rem; margin-bottom: .5rem; word-break: break-all; }
+.admin-page .scan-progress-track { height: 8px; background: var(--surface2); border-radius: 4px; overflow: hidden; }
+.admin-page .scan-progress-fill { height: 100%; background: var(--accent); transition: width .3s; }
+.admin-page .scan-status { margin-top: 1rem; font-weight: 600; }
 .admin-page .poster-section { margin-top: 2rem; border-top: 1px solid var(--surface2); padding-top: 1.5rem; }
 .admin-page .poster-section h3 { font-size: 1rem; margin-bottom: .75rem; }
 .admin-page .poster-section p { font-size: .85rem; color: var(--text2); margin-bottom: .75rem; }
@@ -1423,6 +1428,51 @@ async function loadJobs() {
   }
 }
 
+let _scanJobId = null;
+let _scanLastPercent = 0;
+let _scanLastProgress = null;
+
+function _scanFileName(path) {
+  if (!path) return '';
+  return String(path).replace(/\\/g, '/').split('/').pop() || String(path);
+}
+
+function buildScanProgressHTML(progress, opts) {
+  opts = opts || {};
+  const p = progress || {};
+  const phase = p.current_phase || 'scan';
+  const total = Number(p.total_files) || 0;
+  let processed = Number(p.processed_files) || 0;
+  if (processed < 0) processed = 0;
+  if (total > 0 && processed > total) processed = total;
+  let percent = Number(p.percent);
+  if (!Number.isFinite(percent)) percent = 0;
+  percent = Math.floor(percent);
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+  if (opts.done) percent = 100;
+  if (percent < _scanLastPercent) percent = _scanLastPercent;
+  _scanLastPercent = percent;
+
+  const phaseLabels = { scan: 'Scanning', probe: 'Probing', bridge: 'Indexing' };
+  const phaseLabel = phaseLabels[phase] || phase;
+  let counts;
+  if (total > 0) {
+    counts = `${processed} of ${total}`;
+  } else if (phase === 'scan') {
+    counts = 'searching folder…';
+  } else {
+    counts = 'no files';
+  }
+  const parts = [phaseLabel, counts, `${percent}%`];
+  if (p.current_file) parts.push(_scanFileName(p.current_file));
+  const line = parts.join(' · ');
+  return `<div class="scan-progress" data-percent="${percent}">
+    <div class="scan-progress-line">${esc(line)}</div>
+    <div class="scan-progress-track"><div class="scan-progress-fill" style="width:${percent}%"></div></div>
+  </div>`;
+}
+
 async function runScan() {
   const btn = document.getElementById('scan-btn');
   const stopBtn = document.getElementById('scan-stop-btn');
@@ -1446,6 +1496,8 @@ async function runScan() {
   btn.disabled = true;
   btn.textContent = '⏳ Scanning…';
   reportEl.innerHTML = '<div class="spinner">Starting scan…</div>';
+  _scanLastPercent = 0;
+  _scanLastProgress = null;
 
   try {
     // Start the scan — returns 202 with job_id
@@ -1456,17 +1508,37 @@ async function runScan() {
     stopBtn.style.display = '';
     loadJobs();
 
-    reportEl.innerHTML = '<div class="spinner">Scanning library… this may take a few minutes for large files.</div>';
+    const fallbackHTML = '<div class="spinner">Scanning library… this may take a few minutes for large files.</div>';
+    reportEl.innerHTML = fallbackHTML;
 
-    // Poll for completion
-    const job = await pollJob(jobId);
+    const onUpdate = (jobStatus) => {
+      // Older backends do not send `progress` — keep the fallback spinner.
+      if (!jobStatus || !jobStatus.progress) return;
+      _scanLastProgress = jobStatus.progress;
+      if (jobStatus.status === 'running' || jobStatus.status === 'pending') {
+        reportEl.innerHTML = buildScanProgressHTML(jobStatus.progress);
+      }
+    };
+
+    // Poll for completion — a full library scan can run for hours, so do
+    // not impose the default 20-minute poll limit. Stop/cancel still ends it.
+    const job = await pollJob(jobId, onUpdate, { maxIterations: null });
     if (job.status === 'completed') {
-      reportEl.innerHTML = buildReportHTML(job.result);
+      const progressHTML = job.progress
+        ? buildScanProgressHTML(job.progress, { done: true })
+        : '';
+      reportEl.innerHTML = progressHTML + buildReportHTML(job.result);
+    } else if (job.status === 'cancelled') {
+      const progressHTML = job.progress ? buildScanProgressHTML(job.progress) : '';
+      reportEl.innerHTML = `<div class="scan-status">⏹ Scan cancelled</div>${progressHTML}`;
     } else {
       throw new Error(job.error || 'Scan failed');
     }
   } catch (e) {
-    reportEl.innerHTML = `<div class="error">Scan failed: ${esc(e.message)}</div>`;
+    const progressHTML = _scanLastProgress
+      ? buildScanProgressHTML(_scanLastProgress)
+      : '';
+    reportEl.innerHTML = `<div class="error">Scan failed: ${esc(e.message)}</div>${progressHTML}`;
   } finally {
     btn.disabled = false;
     btn.textContent = '🔍 Scan library';
@@ -1474,8 +1546,6 @@ async function runScan() {
     stopBtn.style.display = 'none';
   }
 }
-
-let _scanJobId = null;
 
 async function stopScan() {
   if (!_scanJobId) return;
@@ -1767,10 +1837,16 @@ async function runPosterOp(mode, btnLabel) {
 
 // ── Shared poster/scan utilities ──────────────────────────────────
 
-async function pollJob(jobId) {
-  for (let i = 0; i < 600; i++) {
+async function pollJob(jobId, onUpdate, opts) {
+  const options = opts || {};
+  // Number of 2s polls before giving up; null/Infinity = wait indefinitely.
+  const maxIterations = options.maxIterations === undefined ? 600 : options.maxIterations;
+  let iterations = 0;
+  while (maxIterations === null || !Number.isFinite(maxIterations) || iterations < maxIterations) {
+    iterations++;
     await new Promise(r => setTimeout(r, 2000));
     const resp = await apiAuth(`/admin/jobs/${jobId}`);
+    if (typeof onUpdate === 'function') onUpdate(resp);
     if (resp.status === 'completed' || resp.status === 'cancelled') return resp;
     if (resp.status === 'failed') throw new Error(resp.error || 'Job failed');
   }

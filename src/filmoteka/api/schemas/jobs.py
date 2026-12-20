@@ -16,6 +16,7 @@ class JobStatusResponse(BaseModel):
     completed_at: datetime | None = None
     error: str | None = None
     result: dict | None = None
+    progress: dict[str, object] | None = None
 
 
 class JobListResponse(BaseModel):
