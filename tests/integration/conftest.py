@@ -96,6 +96,14 @@ def _isolated_posters_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(settings, "posters_dir", tmp_path / "posters")
 
 
+@pytest.fixture(autouse=True)
+def _no_poster_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable poster download retry pauses so tests stay fast."""
+    from filmoteka.infrastructure import poster_cache
+
+    monkeypatch.setattr(poster_cache, "RETRY_BACKOFF_SECONDS", 0.0)
+
+
 @pytest.fixture
 def db_session(db_engine: Engine) -> Generator[Session, None, None]:
     """Provide a session rolled back after each test."""

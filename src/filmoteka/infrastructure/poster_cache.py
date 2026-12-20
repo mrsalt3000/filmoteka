@@ -10,10 +10,14 @@ saving and imports never break when the external CDN is unavailable.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import logging
 import os
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -43,6 +47,37 @@ POSTER_SUFFIXES: tuple[str, ...] = (".jpg", ".png", ".webp", ".gif")
 MAX_POSTER_BYTES = 5 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 10
 _CHUNK_SIZE = 64 * 1024
+
+# Retries for transient download failures (timeouts, connection errors,
+# malformed HTTP responses, HTTP 429/5xx).  Permanent failures — HTTP 404/410
+# (dead link), other 4xx and invalid payloads — are never retried.  Tests may
+# set ``RETRY_BACKOFF_SECONDS`` to ``0`` to skip sleeps and/or lower
+# ``DOWNLOAD_ATTEMPTS``.
+DOWNLOAD_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 0.3
+RETRY_MAX_BACKOFF_SECONDS = 1.0
+
+# Outcome statuses returned by :func:`cache_poster_result`.
+STATUS_CACHED = "cached"
+STATUS_DEAD = "dead"            # HTTP 404/410 — the stored link is dead
+STATUS_TRANSIENT = "transient"  # transient error after all retries
+STATUS_PERMANENT = "permanent"  # non-retryable failure (4xx, bad payload…)
+
+DEAD_HTTP_STATUSES = frozenset({404, 410})
+
+
+@dataclass(frozen=True)
+class PosterFetchResult:
+    """Outcome of one poster download attempt sequence."""
+
+    status: str
+    path: Path | None = None
+    error: str | None = None
+    attempts: int = 0
+
+
+class _PosterPayloadError(Exception):
+    """Non-retryable failure while validating the downloaded payload."""
 
 
 def _posters_root() -> Path:
@@ -77,35 +112,61 @@ def _normalise_content_type(raw: str | None) -> str:
     return raw.split(";", 1)[0].strip().lower()
 
 
-def cache_poster(kind: str, entity_id: int, url: str | None) -> Path | None:
-    """Download *url* into the local poster cache.
+def _is_transient_http_status(status: int) -> bool:
+    return status == 429 or 500 <= status <= 599
 
-    Best-effort: returns the saved path on success, or ``None`` on any
-    failure (bad scheme, network error, unsupported content type,
-    oversized payload, wrong kind/id).  Never raises.
+
+def _classify_error(exc: BaseException) -> str:
+    """Map a download exception to a :data:`PosterFetchResult` status."""
+    if isinstance(exc, HTTPError):
+        if exc.code in DEAD_HTTP_STATUSES:
+            return STATUS_DEAD
+        if _is_transient_http_status(exc.code):
+            return STATUS_TRANSIENT
+        return STATUS_PERMANENT
+    if isinstance(
+        exc,
+        (
+            URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ),
+    ):
+        return STATUS_TRANSIENT
+    return STATUS_PERMANENT
+
+
+def _retry_delay(attempt: int) -> float:
+    """Return the backoff before the next retry after failed *attempt*.
+
+    Exponential from ``RETRY_BACKOFF_SECONDS`` capped at
+    ``RETRY_MAX_BACKOFF_SECONDS``.  Returns ``0.0`` when the base delay is
+    zero (used by tests to disable pauses).
     """
-    stem = _stem(kind, entity_id)
-    if stem is None or not url:
-        return None
+    base = RETRY_BACKOFF_SECONDS
+    if base <= 0:
+        return 0.0
+    return min(RETRY_MAX_BACKOFF_SECONDS, base * (2 ** (attempt - 1)))
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        _logger.warning("Poster cache: unsupported URL for %s: %r", stem, url)
-        return None
 
+def _download_once(stem: str, url: str) -> Path:
+    """Fetch *url* once and atomically store it under *stem*.
+
+    Returns the saved path.  Network errors propagate unchanged; invalid
+    payloads raise :class:`_PosterPayloadError`.
+    """
     tmp_path: Path | None = None
-    destination: Path | None = None
     try:
         request = Request(url, headers={"User-Agent": "Filmoteka/0.1"})
         with urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:  # noqa: S310
             content_type = _normalise_content_type(resp.headers.get("Content-Type"))
             suffix = ALLOWED_CONTENT_TYPES.get(content_type)
             if suffix is None:
-                _logger.warning(
-                    "Poster cache: unsupported Content-Type %r for %s",
-                    content_type, stem,
+                raise _PosterPayloadError(
+                    f"unsupported Content-Type {content_type!r}",
                 )
-                return None
 
             raw_length = resp.headers.get("Content-Length")
             if raw_length is not None:
@@ -114,10 +175,9 @@ def cache_poster(kind: str, entity_id: int, url: str | None) -> Path | None:
                 except ValueError:
                     declared = 0
                 if declared > MAX_POSTER_BYTES:
-                    _logger.warning(
-                        "Poster cache: %s is too large (%d bytes)", stem, declared,
+                    raise _PosterPayloadError(
+                        f"too large ({declared} bytes)",
                     )
-                    return None
 
             root = _posters_root()
             root.mkdir(parents=True, exist_ok=True)
@@ -133,11 +193,9 @@ def cache_poster(kind: str, entity_id: int, url: str | None) -> Path | None:
                         break
                     total += len(chunk)
                     if total > MAX_POSTER_BYTES:
-                        _logger.warning(
-                            "Poster cache: %s exceeds %d bytes",
-                            stem, MAX_POSTER_BYTES,
+                        raise _PosterPayloadError(
+                            f"exceeds {MAX_POSTER_BYTES} bytes",
                         )
-                        return None
                     fh.write(chunk)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -152,10 +210,81 @@ def cache_poster(kind: str, entity_id: int, url: str | None) -> Path | None:
             if old.exists():
                 old.unlink(missing_ok=True)
         return destination
-    except Exception as exc:  # noqa: BLE001 — best-effort cache must never raise
-        _logger.warning("Poster cache: download failed for %s (%s): %s", stem, url, exc)
-        return None
     finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
+
+
+def cache_poster_result(
+    kind: str, entity_id: int, url: str | None
+) -> PosterFetchResult:
+    """Download *url* into the local poster cache with retries.
+
+    Transient failures (timeouts, connection errors, ``URLError``,
+    ``http.client.HTTPException``, HTTP 429 and 5xx) are retried up to
+    ``DOWNLOAD_ATTEMPTS`` times with a short backoff.  Permanent failures —
+    HTTP 404/410 (``dead``), other 4xx (``permanent``) and invalid payloads —
+    are not retried.  The outcome is returned as a :class:`PosterFetchResult`;
+    this function never raises for network or payload errors.
+    """
+    stem = _stem(kind, entity_id)
+    if stem is None or not url:
+        return PosterFetchResult(
+            STATUS_PERMANENT, error="invalid kind/id or empty URL",
+        )
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        _logger.warning("Poster cache: unsupported URL for %s: %r", stem, url)
+        return PosterFetchResult(STATUS_PERMANENT, error="unsupported URL")
+
+    max_attempts = max(1, DOWNLOAD_ATTEMPTS)
+    for attempt in range(1, max_attempts + 1):
+        is_last = attempt >= max_attempts
+        try:
+            path = _download_once(stem, url)
+        except _PosterPayloadError as exc:
+            _logger.warning(
+                "Poster cache: %s for %s: %s", stem, exc, url,
+            )
+            return PosterFetchResult(
+                STATUS_PERMANENT, error=str(exc), attempts=attempt,
+            )
+        except Exception as exc:  # noqa: BLE001 — best-effort cache never raises
+            status = _classify_error(exc)
+            if status == STATUS_TRANSIENT and not is_last:
+                delay = _retry_delay(attempt)
+                _logger.warning(
+                    "Poster cache: %s attempt %d/%d failed for %s (%s); "
+                    "retrying in %.2fs",
+                    stem, attempt, max_attempts, url, exc, delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            _logger.warning(
+                "Poster cache: download %s for %s (%s): %s",
+                status, stem, url, exc,
+            )
+            return PosterFetchResult(
+                status, error=str(exc), attempts=attempt,
+            )
+        else:
+            return PosterFetchResult(
+                STATUS_CACHED, path=path, attempts=attempt,
+            )
+    # The loop always returns on its last iteration; kept for completeness.
+    return PosterFetchResult(
+        STATUS_TRANSIENT, error="download failed", attempts=max_attempts,
+    )
+
+
+def cache_poster(kind: str, entity_id: int, url: str | None) -> Path | None:
+    """Download *url* into the local poster cache.
+
+    Best-effort wrapper around :func:`cache_poster_result`: returns the saved
+    path on success, or ``None`` on any failure (bad scheme, network error,
+    unsupported content type, oversized payload, wrong kind/id).  Never raises.
+    """
+    return cache_poster_result(kind, entity_id, url).path

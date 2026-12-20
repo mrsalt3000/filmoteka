@@ -3868,3 +3868,34 @@
   - Тайминговые ассерты в integration-тестах wall-clock (возможен флак на загруженном CI)
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006
+
+## Task Report: POSTER-013 — 2026-12-20
+
+- Status: `done`
+- Summary: `cache-local` ретраит транзиентные сбои скачивания постеров, мёртвые 404/410 ссылки очищаются и не перезапрашиваются.
+  - `poster_cache.py`: `PosterFetchResult(status, path, error, attempts)` + `cache_poster_result(kind, entity_id, url)`; `cache_poster(...) -> Path | None` оставлен обратно совместимой обёрткой (pipeline/fill-missing/refresh-all тоже получают ретраи). `DOWNLOAD_ATTEMPTS=3`, `RETRY_BACKOFF_SECONDS=0.3`, `RETRY_MAX_BACKOFF_SECONDS=1.0` (0 в тестах отключает паузы). Ретраятся timeout/ConnectionError/URLError/OSError/`http.client.HTTPException` (BadStatusLine/RemoteDisconnected/IncompleteRead), HTTP 429/5xx, в т.ч. обрыв чтения тела (tmp-файл удаляется). Без ретраев: 404/410 → `dead`; прочие 4xx, неверный Content-Type, превышение лимита 5 МБ, плохая схема → `permanent`. Атомарная запись tmp+`os.replace` и проверки сохранены.
+  - `admin.py::_run_cache_local`: при `dead` — `dead += 1`, `film.poster_url = None`, `film.poster_source = None`, commit (только при наличии очищенных); повторный cache-local мёртвый URL не запрашивает; `_run_fill_missing` (`Film.poster_url.is_(None)`) снова берёт фильм в работу после сброса квоты OMDB. Результат: сохранены `checked/cached/failed/already_cached/cancelled/errors`, добавлены `dead`, `transient_failed`, `permanent_failed`; инвариант `checked = cached + failed + dead`, `failed = transient_failed + permanent_failed`.
+  - UI `#cache-local-report`: Checked / Cached / Dead / Failed (transient, permanent) / Already cached; `esc()`; совместимость со старым result без новых полей.
+- Changed files:
+  - `src/filmoteka/infrastructure/poster_cache.py`
+  - `src/filmoteka/api/admin.py`
+  - `src/filmoteka/static/index.html`
+  - `tests/unit/test_poster_cache.py` (+21 unit)
+  - `tests/integration/test_posters.py` (+4 integration)
+  - `tests/integration/conftest.py` (autouse-отключение пауз ретраев в интеграционных тестах)
+  - `agent-tasklist.md` (POSTER-013 marked [x]; ранее добавленный POSTER-012 entry также в этом коммите)
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 286 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_posters.py -q`: 19 passed; `test_admin.py`: 102 passed; `test_importing.py`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY из `.env`)
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет; `node --check`: OK
+  - Живой прогон (temp uvicorn :8046/:8048, temp БД, temp POSTERS_DIR, локальный HTTP-сервер): 503→200 ретраится (2 запроса), таймаут чтения→повтор успешен, 404 → dead и очистка `poster_url`, следующий cache-local мёртвый URL не запрашивает, fill-missing с мок-OMDB заменяет мёртвый постера; всё временное убрано, main/dev-БД не тронуты
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - Худший случай «висящего» URL: 3×10 с + бэкофф ≈ 30.9 с; для 28 таймаут-ссылок последовательный cache-local может занять ~14–15 мин (кандидат на параллелизацию/настройку)
+  - `_classify_error` относит любой `OSError` к транзиентным, включая локальные дисковые ошибки (ENOSPC/EACCES)
+  - Прочие постоянные 4xx (400/403) не помечаются мёртвыми — запрашиваются по одному разу каждый запуск
+  - Нет отдельных unit-тестов на `IncompleteRead` и сохранность прежнего кэш-файла при неудачном обновлении (проверены вручную)
+  - `urlparse(url)` до `try` — синтаксически битый URL может бросить `ValueError` (ловится вызывающим admin)
+- Next task:
+  - POSTER-012 — Хвосты по приёмке POSTER-011

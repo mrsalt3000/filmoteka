@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import pytest
 from fastapi.testclient import TestClient
@@ -321,7 +322,7 @@ class TestCacheLocalPosters:
             fetched.append(url)
             if url.endswith("/good.jpg"):
                 return _FakeResponse(b"good-bytes", "image/jpeg")
-            raise OSError("404 not found")
+            raise HTTPError(url, 403, "Forbidden", None, None)
 
         monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
 
@@ -332,11 +333,19 @@ class TestCacheLocalPosters:
         assert result["checked"] == 2
         assert result["cached"] == 1
         assert result["failed"] == 1
+        assert result["transient_failed"] == 0
+        assert result["permanent_failed"] == 1
+        assert result["dead"] == 0
         assert result["already_cached"] == 1
+        assert result["checked"] == (
+            result["cached"] + result["failed"] + result["dead"]
+        )
         assert sorted(fetched) == [
             "https://cdn.example/bad.jpg",
             "https://cdn.example/good.jpg",
         ]
+        # A non-dead permanent failure keeps the stored URL for a later run.
+        assert bad.poster_url == "https://cdn.example/bad.jpg"
 
         good_path = poster_path("film", good.id)
         assert good_path is not None
@@ -407,12 +416,14 @@ class TestCacheLocalPosters:
         def boom(*_a: Any, **_kw: Any) -> None:
             raise RuntimeError("boom")
 
-        monkeypatch.setattr("filmoteka.api.admin.cache_poster", boom)
+        monkeypatch.setattr("filmoteka.api.admin.cache_poster_result", boom)
 
         result = _run_cache_local(db=db_session)
         assert result["checked"] == 1
         assert result["cached"] == 0
         assert result["failed"] == 1
+        assert result["permanent_failed"] == 1
+        assert result["dead"] == 0
         errors = result["errors"]
         assert isinstance(errors, list)
         assert len(errors) == 1
@@ -453,5 +464,165 @@ class TestCacheLocalPosters:
         assert result["checked"] == 0
         assert result["cached"] == 0
         assert result["failed"] == 0
+        assert result["dead"] == 0
         assert result["cancelled"] is True
         assert poster_path("film", film.id) is None
+
+    # -- POSTER-013: transient retries and dead 404 links -------------------
+
+    def test_transient_timeout_is_retried_and_cached(
+        self, db_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.api.admin import _run_cache_local
+
+        film = Film(title="Slow", poster_url="https://cdn.example/slow.jpg")
+        db_session.add(film)
+        db_session.commit()
+
+        calls: list[str] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0) -> _FakeResponse:
+            calls.append(req.full_url)
+            if len(calls) < 3:
+                raise TimeoutError("read timed out")
+            return _FakeResponse(b"slow-bytes", "image/jpeg")
+
+        monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+        result = _run_cache_local(db=db_session)
+
+        assert result["checked"] == 1
+        assert result["cached"] == 1
+        assert result["failed"] == 0
+        assert result["transient_failed"] == 0
+        assert result["dead"] == 0
+        assert len(calls) == 3
+        saved = poster_path("film", film.id)
+        assert saved is not None
+        assert saved.read_bytes() == b"slow-bytes"
+
+    def test_transient_timeout_exhausts_retries_and_stays_failed(
+        self, db_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.api.admin import _run_cache_local
+
+        url = "https://cdn.example/timeout.jpg"
+        film = Film(title="Timeouts", poster_url=url)
+        db_session.add(film)
+        db_session.commit()
+
+        calls: list[str] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0) -> _FakeResponse:
+            calls.append(req.full_url)
+            raise TimeoutError("still timing out")
+
+        monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+        result = _run_cache_local(db=db_session)
+
+        assert result["checked"] == 1
+        assert result["cached"] == 0
+        assert result["failed"] == 1
+        assert result["transient_failed"] == 1
+        assert result["permanent_failed"] == 0
+        assert result["dead"] == 0
+        assert len(calls) == poster_cache.DOWNLOAD_ATTEMPTS
+        db_session.refresh(film)
+        # A transient failure is not a dead link — the URL is kept for retry.
+        assert film.poster_url == url
+        assert poster_path("film", film.id) is None
+
+    def test_dead_404_clears_poster_url_and_is_not_refetched(
+        self, db_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.api.admin import _run_cache_local
+
+        dead_url = "https://cdn.example/dead.jpg"
+        film = Film(
+            title="Dead Link", poster_url=dead_url, poster_source="omdb",
+        )
+        db_session.add(film)
+        db_session.commit()
+
+        calls: list[str] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0) -> _FakeResponse:
+            calls.append(req.full_url)
+            raise HTTPError(req.full_url, 404, "Not Found", None, None)
+
+        monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+        first = _run_cache_local(db=db_session)
+
+        assert first["checked"] == 1
+        assert first["cached"] == 0
+        assert first["failed"] == 0
+        assert first["dead"] == 1
+        assert first["already_cached"] == 0
+        assert calls == [dead_url]
+        db_session.refresh(film)
+        assert film.poster_url is None
+        assert film.poster_source is None
+        assert poster_path("film", film.id) is None
+
+        second = _run_cache_local(db=db_session)
+
+        assert second["checked"] == 0
+        assert second["cached"] == 0
+        assert second["failed"] == 0
+        assert second["dead"] == 0
+        assert second["already_cached"] == 0
+        # The dead URL is gone, so a repeated run does not request it again.
+        assert calls == [dead_url]
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_fill_missing_replaces_dead_poster_url(
+        self, db_session: Session, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.api.admin import _run_cache_local, _run_fill_missing
+
+        dead_url = "https://cdn.example/dead.jpg"
+        fresh_url = "https://cdn.example/fresh.jpg"
+        film = Film(
+            title="Dead Movie",
+            year=2020,
+            poster_url=dead_url,
+            poster_source="omdb",
+        )
+        db_session.add(film)
+        db_session.commit()
+
+        calls: list[str] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0) -> _FakeResponse:
+            calls.append(req.full_url)
+            if req.full_url == dead_url:
+                raise HTTPError(req.full_url, 404, "Not Found", None, None)
+            return _FakeResponse(b"fresh-bytes", "image/jpeg")
+
+        monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+        first = _run_cache_local(db=db_session)
+        assert first["dead"] == 1
+        assert first["cached"] == 0
+        db_session.refresh(film)
+        assert film.poster_url is None
+
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2",
+            return_value=(fresh_url, "omdb"),
+        ) as mock_omdb:
+            result = _run_fill_missing(db=db_session)
+
+        assert result is not None
+        assert result["updated"] == 1
+        assert mock_omdb.call_count >= 1
+        db_session.refresh(film)
+        assert film.poster_url == fresh_url
+        assert film.poster_source == "omdb"
+        saved = poster_path("film", film.id)
+        assert saved is not None
+        assert saved.read_bytes() == b"fresh-bytes"
+        # The dead URL was requested exactly once (during cache-local).
+        assert calls.count(dead_url) == 1

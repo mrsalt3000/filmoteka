@@ -1721,7 +1721,7 @@ async function runCacheLocalPosters() {
       const errors = r.errors || [];
       reportEl.innerHTML = `<div class="admin-report">
         <h3>Cache posters locally — Complete</h3>
-        <div class="transcode-summary">Checked: ${r.checked ?? 0} | Cached: ${r.cached ?? 0} | Failed: ${r.failed ?? 0} | Already cached: ${r.already_cached ?? 0}</div>
+        <div class="transcode-summary">Checked: ${r.checked ?? 0} | Cached: ${r.cached ?? 0} | Dead: ${r.dead ?? 0} | Failed: ${r.failed ?? 0} (transient: ${r.transient_failed ?? 0}, permanent: ${r.permanent_failed ?? 0}) | Already cached: ${r.already_cached ?? 0}</div>
         ${errors.length > 0 ? `
           <div class="report-errors">
             <strong>Errors (${errors.length})</strong>

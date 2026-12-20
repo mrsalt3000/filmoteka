@@ -84,7 +84,14 @@ from filmoteka.infrastructure.metadata_providers import (
     detect_search_type,
     omdb_search_poster_v2,
 )
-from filmoteka.infrastructure.poster_cache import cache_poster, poster_path
+from filmoteka.infrastructure.poster_cache import (
+    STATUS_CACHED,
+    STATUS_DEAD,
+    STATUS_TRANSIENT,
+    cache_poster,
+    cache_poster_result,
+    poster_path,
+)
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
@@ -1401,6 +1408,11 @@ def _run_cache_local(
     counted and never abort the job.  No external metadata provider
     (OMDB/DeepSeek) is called — only the saved poster URL is fetched.
 
+    Transient download errors are retried inside :func:`cache_poster_result`.
+    A permanent HTTP 404/410 marks the stored link as dead: ``poster_url`` and
+    ``poster_source`` are cleared so later runs do not re-request the URL and
+    ``fill-missing`` can look the poster up again once OMDB is available.
+
     *job_id_holder*, when supplied, carries the id of the background job
     so the loop can honour cancellation via :func:`should_stop`.
     """
@@ -1418,8 +1430,12 @@ def _run_cache_local(
         checked = 0
         cached = 0
         failed = 0
+        transient_failed = 0
+        permanent_failed = 0
+        dead = 0
         already_cached = 0
         cancelled = False
+        cleared_any = False
         errors: list[str] = []
 
         for film in films:
@@ -1438,23 +1454,49 @@ def _run_cache_local(
 
             checked += 1
             try:
-                saved = cache_poster("film", film.id, film.poster_url)
+                outcome = cache_poster_result(
+                    "film", film.id, film.poster_url,
+                )
             except Exception as exc:  # noqa: BLE001 — one film must not fail the job
-                saved = None
+                failed += 1
+                permanent_failed += 1
                 errors.append(f"Film #{film.id} ({film.title}): {exc}")
-            if saved is not None:
+                continue
+
+            if outcome.status == STATUS_CACHED:
                 cached += 1
+            elif outcome.status == STATUS_DEAD:
+                dead += 1
+                _logger.info(
+                    "Poster cache-local: dead poster URL cleared for film #%d: %s",
+                    film.id, film.poster_url,
+                )
+                film.poster_url = None
+                film.poster_source = None
+                cleared_any = True
             else:
                 failed += 1
+                if outcome.status == STATUS_TRANSIENT:
+                    transient_failed += 1
+                else:
+                    permanent_failed += 1
+
+        if cleared_any:
+            db.commit()
 
         _logger.info(
-            "Poster cache-local job %s: checked=%d cached=%d failed=%d already_cached=%d",
-            job_id, checked, cached, failed, already_cached,
+            "Poster cache-local job %s: checked=%d cached=%d failed=%d "
+            "(transient=%d permanent=%d) dead=%d already_cached=%d",
+            job_id, checked, cached, failed, transient_failed,
+            permanent_failed, dead, already_cached,
         )
         return {
             "checked": checked,
             "cached": cached,
             "failed": failed,
+            "transient_failed": transient_failed,
+            "permanent_failed": permanent_failed,
+            "dead": dead,
             "already_cached": already_cached,
             "cancelled": cancelled,
             "errors": errors,

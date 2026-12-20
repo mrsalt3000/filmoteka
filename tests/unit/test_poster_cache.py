@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from http.client import BadStatusLine, RemoteDisconnected
 from pathlib import Path
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 import pytest
 
 from filmoteka.infrastructure import poster_cache
-from filmoteka.infrastructure.poster_cache import cache_poster, poster_path
+from filmoteka.infrastructure.poster_cache import (
+    cache_poster,
+    cache_poster_result,
+    poster_path,
+)
 from filmoteka.infrastructure.settings import settings
 
 
@@ -48,7 +53,24 @@ class _FakeResponse:
 def _posters_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "posters"
     monkeypatch.setattr(settings, "posters_dir", root)
+    # Keep retry tests fast: no real backoff sleeps.
+    monkeypatch.setattr(poster_cache, "RETRY_BACKOFF_SECONDS", 0.0)
     return root
+
+
+def _http_error(code: int, url: str = "https://cdn.example/x.jpg") -> HTTPError:
+    return HTTPError(url, code, "error", None, None)
+
+
+class _FailingReadResponse(_FakeResponse):
+    """Response whose body read raises a transient network error."""
+
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__(b"partial", "image/jpeg")
+        self._exc = exc
+
+    def read(self, n: int = -1) -> bytes:
+        raise self._exc
 
 
 def test_downloads_and_saves_jpeg(
@@ -220,3 +242,236 @@ def test_rejects_invalid_kind_and_id(
 
 def test_poster_path_missing_returns_none(_posters_dir: Path) -> None:
     assert poster_path("film", 42) is None
+
+
+# ---------------------------------------------------------------------------
+# POSTER-013 — transient retries and dead-link classification
+# ---------------------------------------------------------------------------
+
+
+def _fail_then_succeed(
+    exc_factory: Any,
+    *,
+    failures: int,
+    body: bytes = b"ok-bytes",
+) -> Any:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        if len(calls) <= failures:
+            raise exc_factory()
+        return _FakeResponse(body, "image/jpeg")
+
+    return fake_urlopen, calls
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        pytest.param(lambda: TimeoutError("read timed out"), id="timeout"),
+        pytest.param(lambda: ConnectionResetError("reset"), id="connection-reset"),
+        pytest.param(lambda: URLError("connection refused"), id="urlerror"),
+        pytest.param(lambda: OSError("network unreachable"), id="oserror"),
+        pytest.param(lambda: BadStatusLine("bad status"), id="bad-status-line"),
+        pytest.param(lambda: RemoteDisconnected("closed"), id="remote-disconnected"),
+        pytest.param(lambda: _http_error(500), id="http-500"),
+        pytest.param(lambda: _http_error(503), id="http-503"),
+        pytest.param(lambda: _http_error(429), id="http-429"),
+    ],
+)
+def test_transient_error_is_retried_then_succeeds(
+    _posters_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Any,
+) -> None:
+    fake, calls = _fail_then_succeed(exc_factory, failures=1)
+    monkeypatch.setattr(poster_cache, "urlopen", fake)
+
+    result = cache_poster_result("film", 1, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_CACHED
+    assert result.attempts == 2
+    assert len(calls) == 2
+    assert result.path == _posters_dir / "film_1.jpg"
+    assert result.path.read_bytes() == b"ok-bytes"
+
+
+def test_succeeds_on_last_attempt_after_two_timeouts(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake, calls = _fail_then_succeed(
+        lambda: TimeoutError("timed out"), failures=2,
+    )
+    monkeypatch.setattr(poster_cache, "urlopen", fake)
+
+    result = cache_poster_result("film", 2, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_CACHED
+    assert result.attempts == poster_cache.DOWNLOAD_ATTEMPTS == 3
+    assert len(calls) == 3
+    assert result.path is not None and result.path.exists()
+
+
+def test_cache_poster_wrapper_retries_transient_and_returns_path(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake, calls = _fail_then_succeed(lambda: TimeoutError("slow"), failures=1)
+    monkeypatch.setattr(poster_cache, "urlopen", fake)
+
+    saved = cache_poster("film", 3, "https://cdn.example/x.jpg")
+
+    assert saved == _posters_dir / "film_3.jpg"
+    assert len(calls) == 2
+
+
+def test_read_timeout_mid_stream_is_retried_and_tmp_is_cleaned(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FailingReadResponse(TimeoutError("read timed out"))
+        return _FakeResponse(b"complete", "image/jpeg")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 4, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_CACHED
+    assert result.attempts == 2
+    assert calls == 2
+    assert [p.name for p in _posters_dir.iterdir()] == ["film_4.jpg"]
+    assert (_posters_dir / "film_4.jpg").read_bytes() == b"complete"
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_dead_http_status_is_not_retried(
+    _posters_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _http_error(code, req.full_url)
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 5, "https://cdn.example/dead.jpg")
+
+    assert result.status == poster_cache.STATUS_DEAD
+    assert result.path is None
+    assert result.attempts == 1
+    assert len(calls) == 1
+    assert not _posters_dir.exists() or list(_posters_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("code", [400, 401, 403])
+def test_permanent_4xx_is_not_retried(
+    _posters_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _http_error(code, req.full_url)
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 6, "https://cdn.example/denied.jpg")
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.path is None
+    assert result.attempts == 1
+    assert len(calls) == 1
+
+
+def test_transient_errors_exhaust_attempts(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise TimeoutError("still timing out")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 7, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_TRANSIENT
+    assert result.path is None
+    assert result.attempts == poster_cache.DOWNLOAD_ATTEMPTS
+    assert len(calls) == poster_cache.DOWNLOAD_ATTEMPTS
+    assert poster_path("film", 7) is None
+    assert not _posters_dir.exists() or list(_posters_dir.iterdir()) == []
+
+
+def test_transient_retry_does_not_bypass_content_type_check(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError("first attempt timed out")
+        return _FakeResponse(b"<html>", "text/html")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 8, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.path is None
+    assert result.attempts == 2
+    assert calls == 2
+    assert not _posters_dir.exists() or list(_posters_dir.iterdir()) == []
+
+
+def test_invalid_payload_is_permanent_without_retry(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        return _FakeResponse(
+            b"x", "image/jpeg", content_length=poster_cache.MAX_POSTER_BYTES + 1,
+        )
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result("film", 9, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 1
+    assert len(calls) == 1
+    assert not _posters_dir.exists() or list(_posters_dir.iterdir()) == []
+
+
+def test_backoff_sleeps_between_attempts(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(poster_cache, "RETRY_BACKOFF_SECONDS", 0.5)
+    monkeypatch.setattr(poster_cache.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        poster_cache,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("slow")),
+    )
+
+    result = cache_poster_result("film", 10, "https://cdn.example/x.jpg")
+
+    assert result.status == poster_cache.STATUS_TRANSIENT
+    # Two retries after three attempts: 0.5s then 1.0s (capped).
+    assert sleeps == [0.5, 1.0]
