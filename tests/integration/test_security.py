@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 from filmoteka.app import create_app
 from filmoteka.domain.access.models import User
 from filmoteka.domain.access.service import hash_password
+from filmoteka.infrastructure import rate_limit
 from filmoteka.infrastructure.database import get_db
+from filmoteka.infrastructure.rate_limit import RateLimiter
 from filmoteka.infrastructure.settings import settings
 
 pytestmark = pytest.mark.integration
@@ -37,6 +39,7 @@ def prod_client(
         "bootstrap_admin_password",
         "Very-strong-bootstrap-pass-123",
     )
+    monkeypatch.setattr(rate_limit, "limiter", RateLimiter(redis_enabled=False))
     app = create_app()
     app.dependency_overrides[get_db] = lambda: db_session
     with TestClient(app, base_url="https://testserver") as c:
@@ -181,6 +184,25 @@ class TestCsrfProtection:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 200
+
+    def test_non_bearer_authorization_does_not_bypass_csrf(
+        self, prod_client: TestClient, db_session: Session
+    ) -> None:
+        _create_user(db_session, "basic_csrf")
+        prod_client.post(
+            "/auth/login",
+            json={"username": "basic_csrf", "password": "secret123"},
+        )
+        resp = prod_client.put(
+            "/me/incognito",
+            json={"incognito": True},
+            headers={"Authorization": "Basic dXNlcjpwYXNz"},
+        )
+        assert resp.status_code == 403
+        assert "CSRF" in resp.json().get("detail", "") or resp.status_code == 403
+        # CSRF rejections now pass through RequestLog and get a request_id.
+        assert len(resp.headers.get("x-request-id", "")) == 32
+
 
     def test_logout_requires_csrf_header(
         self, prod_client: TestClient, db_session: Session

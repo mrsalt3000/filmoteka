@@ -2569,7 +2569,28 @@
 
   **Verify:** вычитка + сверка команд с `docker-compose.prod.yml`/скриптами.
 
-- [ ] **PROD-013** Финальная приёмка production-блока.
+- [x] **PROD-013** Финальная приёмка production-блока.
+
+  **Сделано (2026-12-20):** independent-ревью production-диффа найдено 16
+  пунктов, критичные исправлены и покрыты тестами: (1) блокер — сохранение
+  `age_group` при `PUT /admin/users/{id}` с `is_active`/частичным телом,
+  запрет child без `age_group`, fail-closed правила для child с пустым/
+  неизвестным `age_group`; (2) возрастной фильтр в рекомендациях (включая
+  LLM-промпт и lookup) и истории; (3) CSRF освобождает только реальный
+  `Authorization: Bearer`, non-ASCII токен даёт 403, а не 500; (4) постеры
+  `Cache-Control: private, no-store, max-age=0`; (5) стрим завершает
+  read-транзакцию до `FileResponse`, не удерживая соединение пула; (6) отмена
+  pending-фоновой задачи не запускает `fn`, ставит `cancelled`/`completed_at`,
+  guard scan/transcode снимается в `finally` воркера; (7) admin backup/restore
+  в production отключены (403), URL разбирается через `make_url`, путь
+  проверяется; (8) transcode и удаление оригиналов в production отключены
+  (read-only библиотека); (9) `PASSWORD_MAX_BYTES <= 72`; (10) аудит
+  destructive admin-операций; (11) CSRF-отказы логируются с `request_id`
+  (RequestLog снаружи CSRF); (12) healthcheck API bypass HTTP_PROXY; (13)
+  runbook restore-команда с ролью-владельцем; (14) мелкие edge-случаи
+  `adjacent`/`series episodes`. Полный прогон: unit 366 passed + 3
+  pre-existing errors; integration 222 + admin 107 + posters 20 + e2e 5
+  passed; staging smoke на финальном образе 67/67. См. docs/progress.md.
 
   **Scope:** полный прогон unit/integration/e2e, ruff/mypy по изменённым файлам;
   живой многопользовательский прогон (два пользователя одновременно, cookie-вход без

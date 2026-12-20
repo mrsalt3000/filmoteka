@@ -205,6 +205,9 @@ class Settings(BaseSettings):
             )
         object.__setattr__(self, "environment", normalized)
 
+        if self.password_max_bytes > 72 or self.password_max_bytes < 1:
+            raise ValueError("PASSWORD_MAX_BYTES must be between 1 and 72 (bcrypt limit)")
+
         if not self.is_production:
             return self
 

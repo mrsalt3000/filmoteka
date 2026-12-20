@@ -45,8 +45,18 @@ def _cookie_value(scope: Scope, name: str) -> str | None:
     return None
 
 
-def _has_header(scope: Scope, name: bytes) -> bool:
-    return any(key.lower() == name for key, _ in scope.get("headers", []))
+def _has_bearer_auth(scope: Scope) -> bool:
+    """True only for a real ``Authorization: Bearer ...`` request header.
+
+    Other Authorization schemes (e.g. Basic from an outer proxy) must not
+    disable CSRF checks for a cookie-authenticated browser request.
+    """
+    for key, value in scope.get("headers", []):
+        if key.lower() == b"authorization":
+            raw = value.decode("latin-1").strip()
+            scheme, _, token = raw.partition(" ")
+            return scheme.lower() == "bearer" and bool(token.strip())
+    return False
 
 
 def _path_without_slash(path: str) -> str:
@@ -74,7 +84,7 @@ class CsrfMiddleware:
         if method in _SAFE_METHODS or path in _CSRF_EXEMPT_PATHS:
             await self.app(scope, receive, send)
             return
-        if _has_header(scope, b"authorization"):
+        if _has_bearer_auth(scope):
             await self.app(scope, receive, send)
             return
 
@@ -90,7 +100,8 @@ class CsrfMiddleware:
                 header_value = value.decode("latin-1")
                 break
         if not csrf_cookie or not header_value or not hmac.compare_digest(
-            csrf_cookie, header_value
+            csrf_cookie.encode("latin-1", errors="replace"),
+            header_value.encode("latin-1", errors="replace"),
         ):
             body = b'{"detail":"CSRF token missing or invalid"}'
             await send(

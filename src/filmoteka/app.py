@@ -229,14 +229,15 @@ def create_app() -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     # Order matters: add_middleware puts each new middleware outside the
-    # previous ones, so SecurityHeaders ends up outermost.
+    # previous ones, so SecurityHeaders ends up outermost and RequestLog wraps
+    # CSRF rejections too (they get a request_id and an access log record).
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=settings.allowed_hosts_list,
         www_redirect=False,
     )
-    app.add_middleware(RequestLogMiddleware)
     app.add_middleware(CsrfMiddleware)
+    app.add_middleware(RequestLogMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(health_router)
     app.include_router(auth_router)

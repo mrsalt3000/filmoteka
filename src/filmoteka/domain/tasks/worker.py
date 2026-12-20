@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable
 from datetime import datetime
@@ -60,6 +61,7 @@ def run_background_job(
     *args: object,
     session_factory: type = SessionLocal,
     on_job_created: Callable[[int], None] | None = None,
+    on_job_finished: Callable[[int], None] | None = None,
     **kwargs: object,
 ) -> BackgroundJob:
     """Create a ``BackgroundJob`` record and run *fn* in a daemon thread.
@@ -97,8 +99,15 @@ def run_background_job(
         job_db = None
         try:
             job_db = session_factory()
-            # Mark as running only once a concurrency slot is acquired.
+            # A job cancelled while waiting for a slot must not start.
             j = job_db.get(BackgroundJob, job_id)
+            if j is not None and (j.cancel_requested or j.status == JOB_CANCELLED):
+                j.status = JOB_CANCELLED
+                j.completed_at = datetime.now()
+                job_db.commit()
+                return
+
+            # Mark as running only once a concurrency slot is acquired.
             if j is not None:
                 j.status = JOB_RUNNING
                 j.started_at = datetime.now()
@@ -111,7 +120,8 @@ def run_background_job(
             j = job_db.get(BackgroundJob, job_id)
             if j is not None:
                 if j.cancel_requested or j.status == JOB_CANCELLED:
-                    # Honour cancelled — keep the status, just attach result
+                    j.status = JOB_CANCELLED
+                    j.completed_at = datetime.now()
                     j.result = result
                     job_db.commit()
                 else:
@@ -131,6 +141,11 @@ def run_background_job(
         finally:
             if job_db is not None:
                 job_db.close()
+            if on_job_finished is not None:
+                with contextlib.suppress(
+                    Exception
+                ):  # cleanup must never leak the semaphore slot
+                    on_job_finished(job_id)
             semaphore.release()
 
     threading.Thread(target=_run, daemon=True).start()

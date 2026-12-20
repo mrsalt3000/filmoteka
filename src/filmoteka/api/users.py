@@ -10,7 +10,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import false as sa_false
 from sqlalchemy import func as sa_func
-from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from filmoteka.api.auth import _get_current_user
@@ -22,6 +21,7 @@ from filmoteka.api.schemas.watch import (
     WatchHistoryItem,
     WatchHistoryResponse,
 )
+from filmoteka.domain.access.age import age_rating_clause, is_age_allowed
 from filmoteka.domain.access.models import User, UserFilmBlacklist
 from filmoteka.domain.catalog.models import (
     Film,
@@ -323,8 +323,19 @@ def _llm_mood_recommendations(
     import json as _json
     from urllib.request import Request, urlopen
 
-    # Build film list from user's library
-    all_films = db.query(Film.title, Film.year).all()
+    # Build film list from user's library (only films allowed for this user)
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    blacklisted = (
+        db.query(UserFilmBlacklist.film_id)
+        .filter(UserFilmBlacklist.user_id == current_user.id)
+        .scalar_subquery()
+    )
+    films_query = db.query(Film.title, Film.year).filter(
+        Film.id.notin_(blacklisted)
+    )
+    if age_clause is not None:
+        films_query = films_query.filter(age_clause)
+    all_films = films_query.all()
     film_list = "\n".join(f"- {f.title} ({f.year or '?'})" for f in all_films)
 
     prompt = (
@@ -360,8 +371,13 @@ def _llm_mood_recommendations(
     result: list[RecommendationItem] = []
     seen_ids: set[int] = set()
     for t in titles:
-        film = db.query(Film).filter(Film.title.ilike(t)).first()
-        if film and film.id not in seen_ids:
+        film_query = db.query(Film).filter(Film.title.ilike(t)).filter(
+            Film.id.notin_(blacklisted)
+        )
+        if age_clause is not None:
+            film_query = film_query.filter(age_clause)
+        film = film_query.first()
+        if film and is_age_allowed(film.age_rating, current_user) and film.id not in seen_ids:
             seen_ids.add(film.id)
             result.append(RecommendationItem(
                 film_id=film.id, title=film.title, year=film.year,
@@ -394,15 +410,17 @@ def _keyword_mood_recommendations(
         .filter(UserFilmBlacklist.user_id == current_user.id).subquery()
     )
 
-    films = (
+    films_query = (
         db.query(Film)
         .options(joinedload(Film.genres))
         .filter(Film.genres.any(Genre.name.in_(genres)))
         .filter(Film.id.notin_(watched))
         .filter(Film.id.notin_(blacklisted))
-        .limit(limit)
-        .all()
     )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        films_query = films_query.filter(age_clause)
+    films = films_query.limit(limit).all()
 
     items = [
         RecommendationItem(
@@ -493,14 +511,9 @@ def get_recommendations(
     if current_user.exclude_family_from_recommendations:
         candidates = candidates.filter(Film.is_family_video == False)  # noqa: E712
 
-    if current_user.role == "child" and current_user.age_group is not None:
-        from filmoteka.api.catalog import _AGE_GROUP_MAX, _AGE_RATING_VALUES
-        max_age = _AGE_GROUP_MAX.get(current_user.age_group)
-        if max_age is not None:
-            allowed = [r for r, v in _AGE_RATING_VALUES.items() if v <= max_age]
-            candidates = candidates.filter(
-                or_(Film.age_rating.is_(None), Film.age_rating.in_(allowed))
-            )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        candidates = candidates.filter(age_clause)
 
     # ── Language filter ─────────────────────────────────────────
     if current_user.filter_by_language:
@@ -669,6 +682,9 @@ def watch_history(
     """Return a paginated list of watch events for the current user."""
     query = (
         db.query(WatchEvent)
+        .join(MediaFile, WatchEvent.media_file_id == MediaFile.id)
+        .join(MovieEdition, MediaFile.edition_id == MovieEdition.id)
+        .join(Film, MovieEdition.film_id == Film.id)
         .options(
             joinedload(WatchEvent.media_file)
             .joinedload(MediaFile.edition)
@@ -679,6 +695,9 @@ def watch_history(
             WatchEvent.incognito == sa_false(),
         )
     )
+    age_clause = age_rating_clause(Film.age_rating, current_user)
+    if age_clause is not None:
+        query = query.filter(age_clause)
 
     total = query.count()
     events = (

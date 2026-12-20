@@ -395,10 +395,9 @@ class TestAdminCreateUser:
             headers={"Authorization": f"Bearer {token}"},
             json={"username": "kid", "password": "pass", "role": "child"},
         )
-        assert resp.status_code == 201
-        body = resp.json()
-        assert body["username"] == "kid"
-        assert body["role"] == "child"
+        # A child account without an age_group is rejected (fail closed).
+        assert resp.status_code == 422
+        assert "age_group" in resp.json()["detail"].lower()
 
     def test_create_user_duplicate(
         self, client: TestClient, db_session: Session
@@ -475,7 +474,12 @@ class TestAdminCreateUser:
         create_resp = client.post(
             "/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"username": "updatable_kid", "password": "pass", "role": "child"},
+            json={
+                "username": "updatable_kid",
+                "password": "pass",
+                "role": "child",
+                "age_group": "0_6",
+            },
         )
         assert create_resp.status_code == 201
         user_id = create_resp.json()["id"]

@@ -215,8 +215,14 @@ curl -fsS https://films.example.com/health/live
   `BACKUP_REMOTE_CMD` для копии вне сервера.
 - Медиатека (`LIBRARY_ROOT`) копируется отдельно через `BACKUP_MEDIA_SRC` +
   `BACKUP_MEDIA_REMOTE_CMD` (rsync/rclone/restic) — скрипт пишет манифест.
-- Восстановление — только в **чистую** БД:
-  `scripts/prod-restore.sh --db filmoteka_restore_YYYYMMDD --create-db --owner filmoteka --yes ...`.
+- Восстановление — только в **чистую** БД от роли-владельца:
+
+  ```bash
+  sudo DB_USER=filmoteka DB_PASSWORD_FILE=/etc/filmoteka/secrets/db_bootstrap_password \
+    scripts/prod-restore.sh --db filmoteka_restore_YYYYMMDD --create-db \
+    --owner filmoteka --yes /var/backups/filmoteka/<dump>.sql.gz
+  ```
+
   После восстановления в новую БД не забудьте выдать гранты runtime-роли
   `filmoteka_app` (SQL в `docs/backup-restore.md`).
 - Раз в квартал проводите учебное восстановление на отдельной БД и сверяйте
@@ -301,3 +307,11 @@ curl -fsS https://films.example.com/health/live
    (официальный образ без non-root пользователя); вариант с non-root и
    высокими внутренними портами — после решения/проверки на staging.
 8. Пиннинг образов по digest (сейчас теги через env-переменные).
+9. Транскодирование аудио и удаление оригиналов в production отключены
+   (библиотека смонтирована read-only); при необходимости — отдельный
+   writable-том для транскодированных копий.
+10. Admin API `/admin/backup` и `/admin/restore` в production отключены
+    (403); используйте `scripts/prod-backup.sh` / `scripts/prod-restore.sh`.
+11. Смена пароля администратора/пользователя через UI пока не реализована:
+    пароль bootstrap-админа меняется через БД/повторный bootstrap на пустой БД;
+    после первого входа смените его в рамках отдельной задачи.

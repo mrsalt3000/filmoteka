@@ -4344,3 +4344,95 @@
   `caddy validate` → Valid configuration; staging `docker compose ps` → все
   healthy; живой smoke 67/67; `learning_sql` 200 до/после.
 - Next task: PROD-013 — финальная приёмка (ревью, исправления, полный отчёт).
+
+## Task Report: PROD-013 — 2026-12-20
+
+- Status: `done` (PROD-014 остаётся `blocked` — развилка для владельца)
+- Summary: независимое ревью, исправление находок, полная приёмка.
+  - Независимое read-only ревью диффа `504c784..HEAD` выявило 1 blocker,
+    2 high, 7 medium, 6 low. Исправлено:
+    * **Blocker:** `PUT /admin/users/{id}` больше не затирает `age_group`
+      при `is_active`/частичном теле (`model_fields_set`); создание/очистка
+      child без `age_group` → 422; правила возраста fail-closed (`child` с
+      пустым/неизвестным `age_group` не видит контент).
+    * **High:** возрастной фильтр добавлен в mood-рекомендации (keyword и LLM:
+      и промпт, и lookup), в `watch_history`; LLM получает только разрешённые
+      фильмы и blacklist.
+    * **Medium:** CSRF-исключение только для `Authorization: Bearer ...`
+      (Basic/иной заголовок не обходит); сравнение токена по bytes (non-ASCII
+      → 403, не 500); постеры `private, no-store, max-age=0`; `stream_media`
+      завершает read-транзакцию `db.commit()` до `FileResponse` (не держит
+      соединение пула на всё видео); отмена pending-задачи не запускает `fn`
+      и ставит `cancelled`/`completed_at`, guard scan/transcode снимается
+      callback-ом в `finally` воркера; admin backup/restore в production →
+      403 (используются скрипты), URL через `sqlalchemy.engine.make_url`,
+      путь backup проверяется; transcode и удаление оригиналов в production
+      → 403 (read-only библиотека); запись `PASSWORD_MAX_BYTES <= 72`.
+    * **Low:** healthcheck API обходит HTTP_PROXY; аудит destructive
+      admin-действий (`clear_watch_stats`, `resolve_conflict`, `keep_edition`,
+      `delete_media`, `delete_original`); RequestLog снаружи CSRF (403 CSRF
+      логируются и получают `request_id`); runbook restore с
+      `DB_USER=filmoteka`/паролем-файлом; `adjacent`/`list_episodes` скрывают
+      restricted-серию от ребёнка.
+  - Тесты: добавлены regression-тесты в `test_content_access.py`
+    (fail-closed child, сохранение age_group, prod 403 на backup/restore/
+    transcode, история/LLM-рекомендации без adult), `test_security.py`
+    (Basic не обходит CSRF, CSRF 403 с request_id), `test_posters.py`
+    (private/no-store), `test_admin.py` (child требует age_group),
+    `test_worker_concurrency.py` (отмена pending), `test_settings.py`
+    (max bytes), новый `tests/unit/test_security_middleware.py` (ASGI
+    non-ASCII/Basic/Bearer CSRF).
+  - Итоговые прогоны:
+    * unit: **366 passed**, 3 pre-existing errors (`tests/unit/test_health.py`
+      — схема main DB не создана для unit-окружения; не связаны с блоком);
+    * integration: **222 passed** (auth/bootstrap/security/content/rate/
+      watch_concurrency/observability/media/users/importing/e2e_flows/
+      import_progress), **107 passed** admin, **20 passed** posters (каждый
+      набор отдельно; совместный прогон admin+posters даёт pre-existing
+      isolation-сбой `updated==2`), **5 passed** e2e;
+    * `test_catalog.py`: те же 11 pre-existing FTS-search падений;
+      `test_migrations.py::test_all_migrations_apply`: pre-existing падение
+      downgrade старой миграции `48634499438a` (наша `b3c4d5e6f7a8`
+      downgrade/upgrade проходит в `test_downgrade_roundtrip`);
+    * `ruff` по изменённым файлам → clean; `mypy`: новые/изменённые
+      core-модули (settings/security/sessions/service/policy/logging/audit/
+      database/age/posters/media/series/auth/health) clean, в admin/users/
+      worker остаются pre-existing типовые замечания;
+    * staging на `tablet-server`: финальный образ после фиксов — **67/67 PASS**,
+      все контейнеры healthy; стенд погашен и очищен, `learning_sql` 200.
+- Changed files (commit): `src/filmoteka/api/admin.py`,
+  `src/filmoteka/api/media.py`, `src/filmoteka/api/posters.py`,
+  `src/filmoteka/api/series.py`, `src/filmoteka/api/users.py`,
+  `src/filmoteka/app.py`, `src/filmoteka/domain/access/age.py`,
+  `src/filmoteka/domain/tasks/worker.py`,
+  `src/filmoteka/infrastructure/security.py`,
+  `src/filmoteka/infrastructure/settings.py`,
+  `tests/integration/test_admin.py`, `tests/integration/test_content_access.py`,
+  `tests/integration/test_posters.py`, `tests/integration/test_security.py`,
+  `tests/unit/test_security_middleware.py`, `tests/unit/test_settings.py`,
+  `tests/unit/test_worker_concurrency.py`, `docs/production-runbook.md`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- Остаточные развилки для человека (см. раздел 6 плана и раздел 9 runbook):
+  1. PROD-014 MFA администратора: A) TOTP в приложении + recovery (~3–4 ч,
+     рекомендуется), B) приватный админ-маршрут через VPN/Tailscale (~0.5–1 ч
+     настройки + клиент), C) внешний IdP (~2–4 ч + зависимость).
+  2. Публичный хостинг: `tablet-server` — домашний staging за CGNAT; нужен
+     реальный VPS/публичный IP с доменом (или туннель) и DNS/ACME.
+  3. Политика регистрации: сейчас закрытая (админ создаёт аккаунты); можно
+     инвайты/открытая с подтверждением.
+  4. Хеширование паролей: bcrypt cost 12 остаётся; Argon2id — отдельная
+     задача (~1–2 ч с ленивым rehash).
+  5. Off-host копия медиатеки: выбрать rsync/restic и хранилище; скрипт уже
+     поддерживает `BACKUP_MEDIA_SRC`/`BACKUP_MEDIA_REMOTE_CMD` (~1 ч).
+  6. Масштабирование фоновых задач: сейчас 1 процесс API + семафор; вынос в
+     Redis-worker — отдельная задача (~1–2 дня), для семейного сервера можно
+     оставить как есть.
+  7. CSP: SPA использует inline JS/CSS (`'unsafe-inline'`); вынос во внешние
+     файлы (~2–4 ч) — P2.
+  8. Caddy запущен от root с единственной capability `NET_BIND_SERVICE`;
+     альтернатива — non-root и внутренние порты 8080/8443 (~0.5–1 ч + проверка
+     ACME).
+  9. Пиннинг образов по digest и смена bootstrap-пароля/пароля в UI —
+     операционные задачи после выбора таргета.
+- Next task: решения по развилкам (в первую очередь PROD-014 и выбор
+  публичного сервера).

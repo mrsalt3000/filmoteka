@@ -88,6 +88,8 @@ class TestPosterEndpoint:
         assert resp.headers["content-type"] == "image/jpeg"
         assert resp.content == b"jpeg-data"
         assert "max-age" in resp.headers["cache-control"]
+        assert "private" in resp.headers["cache-control"]
+        assert "no-store" in resp.headers["cache-control"]
 
     def test_serves_without_auth(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch

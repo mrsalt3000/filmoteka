@@ -214,6 +214,11 @@ def list_episodes(
     age_clause = age_rating_clause(Film.age_rating, current_user)
     if age_clause is not None:
         query = query.filter(age_clause)
+        if db.query(Film.id).filter(Film.series_id == series_id, age_clause).first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Series not found",
+            )
     if season is not None:
         query = query.filter(Film.season_number == season)
 

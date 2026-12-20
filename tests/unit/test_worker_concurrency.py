@@ -36,6 +36,11 @@ class TestJobSemaphore:
 class _Store:
     def __init__(self) -> None:
         self.jobs: dict[int, BackgroundJob] = {}
+        self.next_id = 0
+
+    def new_id(self) -> int:
+        self.next_id += 1
+        return self.next_id
 
 
 class _FakeSession:
@@ -48,13 +53,13 @@ class _FakeSession:
 
     def commit(self) -> None:
         if self._new is not None and self._new.id is None:
-            self._new.id = 1
-            self.store.jobs[1] = self._new
+            self._new.id = self.store.new_id()
+            self.store.jobs[self._new.id] = self._new
             self._new = None
 
     def refresh(self, obj: Any) -> None:
         if obj.id is None:
-            obj.id = 1
+            obj.id = self.store.new_id()
         self.store.jobs[obj.id] = obj
 
     def get(self, _model: object, job_id: int) -> BackgroundJob | None:
@@ -108,3 +113,50 @@ class TestRunBackgroundJobConcurrency:
             time.sleep(0.02)
         assert second.status == JOB_COMPLETED
         assert max_active == 1
+
+    def test_cancelled_pending_job_never_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from filmoteka.domain.tasks.models import JOB_CANCELLED
+
+        monkeypatch.setattr(settings, "max_concurrent_jobs", 1)
+        store = _Store()
+        factory = lambda: _FakeSession(store)  # noqa: E731
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+
+        def blocking() -> dict[str, str]:
+            calls.append("first")
+            started.set()
+            release.wait(timeout=3)
+            return {"ok": "first"}
+
+        def second_fn() -> dict[str, str]:
+            calls.append("second")
+            return {"ok": "second"}
+
+        worker.run_background_job(
+            "first", blocking, session_factory=factory
+        )
+        assert started.wait(timeout=2)
+
+        job2 = worker.run_background_job(
+            "second", second_fn, session_factory=factory
+        )
+        # Cancel the job while it is still waiting for a concurrency slot.
+        stored2 = store.jobs[job2.id]
+        stored2.cancel_requested = True
+        stored2.status = JOB_CANCELLED
+
+        time.sleep(0.05)
+        release.set()
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if stored2.completed_at is not None:
+                break
+            time.sleep(0.02)
+
+        assert calls == ["first"]
+        assert stored2.status == JOB_CANCELLED
+        assert stored2.completed_at is not None

@@ -14,7 +14,9 @@ from filmoteka.domain.access.models import User
 from filmoteka.domain.access.service import hash_password
 from filmoteka.domain.catalog.models import Film, MediaFile, MovieEdition, Series
 from filmoteka.domain.watching.models import WatchEvent
+from filmoteka.infrastructure import rate_limit
 from filmoteka.infrastructure.database import get_db
+from filmoteka.infrastructure.rate_limit import RateLimiter
 from filmoteka.infrastructure.settings import settings
 
 pytestmark = pytest.mark.integration
@@ -40,6 +42,7 @@ def prod_client(
         "bootstrap_admin_password",
         "Very-strong-bootstrap-pass-123",
     )
+    monkeypatch.setattr(rate_limit, "limiter", RateLimiter(redis_enabled=False))
     app = create_app()
     app.dependency_overrides[get_db] = lambda: db_session
     with TestClient(app, base_url="https://testserver") as c:
@@ -425,3 +428,173 @@ class TestChildContentRestrictions:
             headers=headers,
         )
         assert resp.status_code == 403
+
+
+class TestChildFailClosedAndAdminEdits:
+    def test_child_without_age_group_sees_nothing(
+        self, client: TestClient, db_session: Session, tmp_path: Path
+    ) -> None:
+        _user(db_session, "child_no_group", role="child", age_group=None)
+        headers = _login(client, "child_no_group")
+        allowed_file = tmp_path / "x.mp4"
+        allowed_file.write_bytes(b"x")
+        film, media = _film(
+            db_session, "Unrated Film", age_rating=None, media_path=str(allowed_file)
+        )
+        assert media is not None
+        listing = client.get("/films", headers=headers)
+        assert listing.status_code == 200
+        assert listing.json()["items"] == []
+        assert client.get(f"/films/{film.id}", headers=headers).status_code == 404
+        assert (
+            client.get(
+                f"/media/{media.id}/stream", headers=headers
+            ).status_code
+            == 404
+        )
+
+    def test_admin_deactivation_preserves_age_group(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        admin = _user(db_session, "age_admin", role="admin")
+        headers = _login(client, "age_admin")
+        create = client.post(
+            "/admin/users",
+            headers=headers,
+            json={
+                "username": "age_child",
+                "password": "secret123",
+                "role": "child",
+                "age_group": "7_12",
+            },
+        )
+        assert create.status_code == 201
+        child_id = create.json()["id"]
+
+        update = client.put(
+            f"/admin/users/{child_id}",
+            headers=headers,
+            json={"is_active": False},
+        )
+        assert update.status_code == 200
+        body = update.json()
+        assert body["is_active"] is False
+        assert body["age_group"] == "7_12"
+
+        clear_group = client.put(
+            f"/admin/users/{child_id}",
+            headers=headers,
+            json={"age_group": None},
+        )
+        assert clear_group.status_code == 422
+
+        create_no_group = client.post(
+            "/admin/users",
+            headers=headers,
+            json={
+                "username": "age_child2",
+                "password": "secret123",
+                "role": "child",
+            },
+        )
+        assert create_no_group.status_code == 422
+        assert admin.id > 0
+
+    def test_production_disables_admin_backup_restore_and_transcode(
+        self, prod_client: TestClient, db_session: Session
+    ) -> None:
+        _user(db_session, "prod_ops_admin", role="admin")
+        headers = _login(prod_client, "prod_ops_admin")
+        assert (
+            prod_client.post("/admin/backup", headers=headers).status_code == 403
+        )
+        assert (
+            prod_client.post(
+                "/admin/restore/anything.sql", headers=headers
+            ).status_code
+            == 403
+        )
+        assert (
+            prod_client.post(
+                "/admin/media/transcode-audio", headers=headers
+            ).status_code
+            == 403
+        )
+
+
+class TestChildRecommendationsAndHistory:
+    def test_watch_history_hides_restricted_films(
+        self, client: TestClient, db_session: Session, tmp_path: Path
+    ) -> None:
+        child = _user(db_session, "hist_child", role="child", age_group="7_12")
+        headers = _login(client, "hist_child")
+        bad_file = tmp_path / "bad.mp4"
+        bad_file.write_bytes(b"x")
+        adult, adult_media = _film(
+            db_session, "History Adult", age_rating="18+", media_path=str(bad_file)
+        )
+        assert adult_media is not None
+        db_session.add(
+            WatchEvent(
+                media_file_id=adult_media.id,
+                user_id=child.id,
+                last_position=12.0,
+            )
+        )
+        db_session.commit()
+        resp = client.get("/me/watch/history", headers=headers)
+        assert resp.status_code == 200
+        titles = [item["film_title"] for item in resp.json()["items"]]
+        assert "History Adult" not in titles
+
+    def test_llm_mood_prompt_and_results_exclude_adult_films(
+        self,
+        client: TestClient,
+        db_session: Session,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import json as _json
+        import urllib.request
+
+        monkeypatch.setattr(settings, "deepseek_api_key", "test-key")
+        monkeypatch.setattr(settings, "llm_api_url", None)
+        monkeypatch.setattr(settings, "rate_limit_enabled", False)
+        _user(db_session, "mood_child", role="child", age_group="7_12")
+        headers = _login(client, "mood_child")
+        _film(db_session, "Kid Safe", age_rating="6+")
+        _film(db_session, "Adult Secret", age_rating="18+")
+
+        captured: dict[str, str] = {}
+
+        class _FakeResponse:
+            status = 200
+
+            def read(self) -> bytes:
+                return _json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "Kid Safe\nAdult Secret"
+                                }
+                            }
+                        ]
+                    }
+                ).encode()
+
+        def _fake_urlopen(req: object, timeout: float) -> _FakeResponse:
+            data = getattr(req, "data", b"") or b""
+            captured["body"] = data.decode("utf-8", errors="replace")
+            return _FakeResponse()
+
+        monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+        resp = client.post(
+            "/me/recommendations/by-mood",
+            json={"query": "test mood"},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        titles = [item["title"] for item in resp.json()["items"]]
+        assert "Kid Safe" in titles
+        assert "Adult Secret" not in titles
+        assert "Adult Secret" not in captured["body"]

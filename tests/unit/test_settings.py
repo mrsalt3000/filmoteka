@@ -96,6 +96,7 @@ class TestProductionValidation:
             {"database_url": "postgresql+psycopg://filmoteka:filmoteka@db:5432/filmoteka"},
             {"redis_url": "redis://redis:6379/0"},
             {"password_max_bytes": 32},
+            {"password_max_bytes": 100},
         ],
     )
     def test_unsafe_production_settings_fail_fast(self, bad: dict[str, object]) -> None:

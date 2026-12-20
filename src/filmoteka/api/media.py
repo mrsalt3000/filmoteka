@@ -157,12 +157,17 @@ def stream_media(
     path = Path(media.file_path)
 
     # If the stored path doesn't resolve, try to find the file
-    # under the current library root (handles env switches e.g. Docker ↔ native).
+    # under the current library root (handles env switches Docker ↔ native).
     if not path.is_file():
-        resolved = _resolve_media_path(media.file_path, config.paths.target_root)
+        resolved = _resolve_media_path(
+            media.file_path, config.paths.target_root
+        )
         if resolved is not None:
             _logger.info(
-                "Re-indexed media %d: %s → %s", media.id, media.file_path, resolved
+                "Re-indexed media %d: %s → %s",
+                media.id,
+                media.file_path,
+                resolved,
             )
             media.file_path = str(resolved)
             db.commit()
@@ -175,6 +180,11 @@ def stream_media(
 
     suffix = path.suffix.lower()
     mime = _mime_type(suffix)
+    display_name = media.media_alias or path.name
+    # Commit/end the read transaction before returning FileResponse so the
+    # pooled DB connection is released instead of being held for the whole
+    # stream (the FastAPI dependency finalizer runs after the response).
+    db.commit()
 
     # HEAD — return minimal headers without body
     if request.method == "HEAD":
@@ -186,7 +196,6 @@ def stream_media(
         )
 
     # All formats — standard FileResponse with Range support
-    display_name = media.media_alias or path.name
     return FileResponse(
         path=path,
         filename=display_name,
@@ -224,13 +233,13 @@ def adjacent_episode(
         return AdjacentEpisodeOut()
 
     film = db.get(Film, edition.film_id)
-    if film is None or film.series_id is None:
-        return AdjacentEpisodeOut()
-    if not is_age_allowed(film.age_rating, current_user):
+    if film is not None and not is_age_allowed(film.age_rating, current_user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Media file not found",
         )
+    if film is None or film.series_id is None:
+        return AdjacentEpisodeOut()
 
     # Get series info
     series = film.series

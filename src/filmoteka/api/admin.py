@@ -129,6 +129,20 @@ _background_session_factory = SessionLocal
 _job_start_lock = threading.Lock()
 
 
+def _clear_scan_guard(job_id: int) -> None:
+    global _active_scan_job_id  # noqa: PLW0603
+    with _job_start_lock:
+        if _active_scan_job_id == job_id:
+            _active_scan_job_id = None
+
+
+def _clear_transcode_guard(job_id: int) -> None:
+    global _active_transcode_job_id  # noqa: PLW0603
+    with _job_start_lock:
+        if _active_transcode_job_id == job_id:
+            _active_transcode_job_id = None
+
+
 @router.get("/health")
 def admin_health(
     current_user: User = Depends(require_role("admin")),
@@ -230,14 +244,8 @@ def cancel_job(
         details={"job_status": job.status},
     )
 
-    # Release scan guard if cancelling a scan job
-    global _active_scan_job_id, _active_transcode_job_id  # noqa: PLW0603
-    with _job_start_lock:
-        if job_id == _active_scan_job_id:
-            _active_scan_job_id = None
-        if job_id == _active_transcode_job_id:
-            _active_transcode_job_id = None
-
+    # The worker releases the scan/transcode guard in its finally callback,
+    # so a new job cannot start while a cancelling job is still running.
     return {"status": "ok", "id": job.id, "job_status": job.status}
 
 
@@ -317,6 +325,13 @@ def admin_clear_user_stats(
         WatchEvent.incognito == sa_false(),
     ).delete(synchronize_session=False)
     db.commit()
+    audit_event(
+        "admin_clear_watch_stats",
+        "clear_watch_stats",
+        actor_id=current_user.id,
+        target_type="user",
+        target_id=user_id,
+    )
 
 
 @router.get("/watch-stats/summary", response_model=AdminWatchStatsSummaryResponse)
@@ -444,7 +459,14 @@ def admin_create_backup(
 
     Runs in a background job. Poll ``GET /admin/jobs/{job_id}``
     for completion.  The backup file path is returned in ``result``.
+    In production use ``scripts/prod-backup.sh`` instead (off-host copy,
+    checksums, retention, owner role).
     """
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin backup API is disabled in production; use scripts/prod-backup.sh",
+        )
     job = run_background_job(
         "backup", _run_backup,
         session_factory=_background_session_factory,
@@ -472,24 +494,20 @@ def _run_backup() -> dict | None:
     filename = f"filmoteka_{timestamp}.sql"
     filepath = backup_dir / filename
 
-    # Parse database_url for pg_dump connection
-    url = settings.database_url
-    # postgresql://user:password@host:port/dbname
-    parts = url.replace("postgresql://", "").split("@")
-    user_pass = parts[0].split(":")
-    host_db = parts[1].split("/")
-    host_port = host_db[0].split(":")
+    from sqlalchemy.engine import make_url
 
+    parsed = make_url(settings.database_url)
     env = os.environ.copy()
-    env["PGPASSWORD"] = user_pass[1]
+    if parsed.password:
+        env["PGPASSWORD"] = parsed.password
 
     result = subprocess.run(
         [
             "pg_dump",
-            "-h", host_port[0],
-            "-p", host_port[1] if len(host_port) > 1 else "5432",
-            "-U", user_pass[0],
-            "-d", host_db[1],
+            "-h", parsed.host or "localhost",
+            "-p", str(parsed.port or 5432),
+            "-U", parsed.username or "postgres",
+            "-d", parsed.database or "filmoteka",
             "-f", str(filepath),
             "--no-owner",
             "--no-acl",
@@ -537,9 +555,31 @@ def admin_restore_backup(
 
     The *filename* must be a valid ``.sql`` file in the backup directory.
     Runs in a background job. Poll ``GET /admin/jobs/{job_id}``.
+    In production use ``scripts/prod-restore.sh`` (owner role, checksum
+    verification, explicit clean target database) instead.
     """
-    filepath = Path(settings.backup_dir) / filename
-    if not filepath.is_file() or filepath.suffix != ".sql":
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin restore API is disabled in production; use scripts/prod-restore.sh",
+        )
+    backup_root = Path(settings.backup_dir).resolve()
+    candidate = Path(filename)
+    if (
+        candidate.is_absolute()
+        or len(candidate.parts) != 1
+        or candidate.name in {"", ".", ".."}
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Backup file '{filename}' not found",
+        )
+    filepath = (backup_root / candidate).resolve()
+    if (
+        filepath.parent != backup_root
+        or not filepath.is_file()
+        or filepath.suffix != ".sql"
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Backup file '{filename}' not found",
@@ -565,24 +605,26 @@ def _run_restore(filename: str) -> dict | None:
     import os
     import subprocess
 
-    filepath = Path(settings.backup_dir) / filename
-    url = settings.database_url
-    parts = url.replace("postgresql://", "").split("@")
-    user_pass = parts[0].split(":")
-    host_db = parts[1].split("/")
-    host_port = host_db[0].split(":")
+    from sqlalchemy.engine import make_url
 
+    backup_root = Path(settings.backup_dir).resolve()
+    filepath = (backup_root / Path(filename).name).resolve()
+    if filepath.parent != backup_root or not filepath.is_file():
+        raise RuntimeError(f"Backup file not found: {filename}")
+
+    parsed = make_url(settings.database_url)
     env = os.environ.copy()
-    env["PGPASSWORD"] = user_pass[1]
+    if parsed.password:
+        env["PGPASSWORD"] = parsed.password
 
     with open(filepath) as f:
         result = subprocess.run(
             [
                 "psql",
-                "-h", host_port[0],
-                "-p", host_port[1] if len(host_port) > 1 else "5432",
-                "-U", user_pass[0],
-                "-d", host_db[1],
+                "-h", parsed.host or "localhost",
+                "-p", str(parsed.port or 5432),
+                "-U", parsed.username or "postgres",
+                "-d", parsed.database or "filmoteka",
             ],
             stdin=f,
             env=env,
@@ -620,6 +662,11 @@ def admin_create_user(
                 f"Invalid age_group '{body.age_group}'. "
                 f"Allowed: {', '.join(sorted(VALID_AGE_GROUPS))}"
             ),
+        )
+    if body.role == "child" and body.age_group is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Child users require age_group",
         )
 
     existing = db.query(User).filter(User.username == body.username).first()
@@ -664,14 +711,20 @@ def admin_update_user(
             detail="User not found",
         )
 
-    if body.age_group is not None and body.age_group not in VALID_AGE_GROUPS:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                f"Invalid age_group '{body.age_group}'. "
-                f"Allowed: {', '.join(sorted(VALID_AGE_GROUPS))}"
-            ),
-        )
+    if "age_group" in body.model_fields_set:
+        if body.age_group is not None and body.age_group not in VALID_AGE_GROUPS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Invalid age_group '{body.age_group}'. "
+                    f"Allowed: {', '.join(sorted(VALID_AGE_GROUPS))}"
+                ),
+            )
+        if user.role == "child" and body.age_group is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Child users require age_group",
+            )
 
     changes: dict[str, object] = {}
     if body.is_active is not None:
@@ -685,9 +738,9 @@ def admin_update_user(
         if not body.is_active:
             revoke_all_user_sessions(db, user.id)
 
-    if body.age_group is not None:
+    if "age_group" in body.model_fields_set:
         changes["age_group"] = body.age_group
-    user.age_group = body.age_group
+        user.age_group = body.age_group
     db.commit()
     db.refresh(user)
     audit_event(
@@ -738,6 +791,7 @@ def import_scan(
             "import_scan", _run_import_job, config, progress, job_id_box,
             session_factory=_background_session_factory,
             on_job_created=_register_scan_progress,
+            on_job_finished=_clear_scan_guard,
         )
         job_id = job_id_box[0] if job_id_box else _active_scan_job_id
     audit_event(
@@ -774,9 +828,6 @@ def _run_import_job(
             )
         return report.to_dict()
     finally:
-        with _job_start_lock:
-            if _active_scan_job_id == job_id:
-                _active_scan_job_id = None
         db.close()
 
 
@@ -837,6 +888,13 @@ def admin_resolve_conflict(
         raise HTTPException(status_code=404, detail="Film not found")
     film.needs_review = False
     db.commit()
+    audit_event(
+        "admin_resolve_conflict",
+        "resolve_conflict",
+        actor_id=current_user.id,
+        target_type="film",
+        target_id=film_id,
+    )
 
 
 @router.post("/conflicts/{film_id}/keep-edition/{edition_id}", status_code=200)
@@ -870,6 +928,18 @@ def admin_keep_edition(
 
     film.needs_review = False
     db.commit()
+    audit_event(
+        "admin_keep_edition",
+        "keep_edition",
+        actor_id=current_user.id,
+        target_type="film",
+        target_id=film_id,
+        details={
+            "kept_edition_id": edition_id,
+            "deleted_media": deleted_media,
+            "deleted_editions": deleted_editions,
+        },
+    )
     return {
         "status": "ok",
         "film_id": film_id,
@@ -891,6 +961,13 @@ def admin_delete_media(
         raise HTTPException(status_code=404, detail="MediaFile not found")
     db.delete(media)
     db.commit()
+    audit_event(
+        "admin_delete_media",
+        "delete_media",
+        actor_id=current_user.id,
+        target_type="media_file",
+        target_id=media_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -954,6 +1031,12 @@ def delete_transcoded_original(
     """
     from pathlib import Path
 
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Deleting originals is disabled in production (read-only library)",
+        )
+
     p = Path(original_path)
     if ".tr" in p.suffixes[:-1]:
         return {"status": "error", "error": "Refusing to delete a .tr file via this endpoint"}
@@ -963,6 +1046,12 @@ def delete_transcoded_original(
 
     try:
         p.unlink()
+        audit_event(
+            "admin_delete_original",
+            "delete_original",
+            actor_id=current_user.id,
+            details={"path": original_path},
+        )
         return {"status": "ok", "deleted": original_path}
     except OSError as exc:
         return {"status": "error", "error": str(exc)}
@@ -2478,6 +2567,14 @@ def transcode_media_audio(
     Starts a background task.  Poll ``GET /admin/jobs/{job_id}``
     for completion.
     """
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Audio transcoding is disabled in production: the media library "
+                "is mounted read-only. Transcode files before deployment."
+            ),
+        )
     global _active_transcode_job_id  # noqa: PLW0603
 
     with _job_start_lock:
@@ -2493,6 +2590,7 @@ def transcode_media_audio(
         job = run_background_job(
             "transcode_audio", _run_transcode_audio,
             session_factory=_background_session_factory,
+            on_job_finished=_clear_transcode_guard,
         )
         _active_transcode_job_id = job.id
     with _transcode_lock:

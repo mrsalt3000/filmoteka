@@ -21,7 +21,7 @@ from filmoteka.infrastructure.poster_cache import (
 
 router = APIRouter(prefix="/posters", tags=["posters"])
 
-_CACHE_CONTROL = "public, max-age=86400"
+_CACHE_CONTROL = "private, no-store, max-age=0"
 
 
 @router.get("/{kind}/{entity_id}", response_model=None)
