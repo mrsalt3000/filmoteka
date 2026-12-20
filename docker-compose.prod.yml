@@ -1,0 +1,302 @@
+# Production Docker Compose for Filmoteka.
+#
+# Only Caddy publishes ports (HTTP/HTTPS). The API, PostgreSQL and Redis live
+# on internal Docker networks, and secrets are mounted from files in
+# ${SECRETS_DIR:-/etc/filmoteka/secrets}.
+#
+# Required secret files (one value per file, no trailing spaces):
+#   secret_key              — random string, >= 32 chars (e.g. openssl rand -hex 32)
+#   database_url            — postgresql+psycopg://filmoteka_app:<app_db_password>@db:5432/filmoteka
+#   migration_database_url  — postgresql+psycopg://filmoteka:<db_bootstrap_password>@db:5432/filmoteka
+#   redis_url               — redis://:<redis_password>@redis:6379/0
+#   db_bootstrap_password   — password for the PostgreSQL owner/superuser role
+#   app_db_password         — password for the least-privilege runtime role
+#   redis_password          — password for Redis (use URL-safe/hex characters)
+#   bootstrap_admin_password — initial admin password (empty DB first start)
+#
+# Example: SECRETS_DIR=/etc/filmoteka/secrets docker compose -f docker-compose.prod.yml up -d --build
+# Set PUBLIC_HOSTNAME to the same hostname as SITE_ADDRESS (hostnames only,
+# comma-separated for ALLOWED_HOSTS), otherwise the app rejects requests.
+# Staging: set SITE_ADDRESS, PUBLIC_HOSTNAME, HTTP_BIND/HTTP_PORT, HTTPS_BIND/HTTPS_PORT
+# and SECRETS_DIR (or override the project name with -p / COMPOSE_PROJECT_NAME).
+#
+# NOTE: Docker Compose mounts local file secrets as bind mounts and preserves
+# host ownership/mode. Non-root containers must be able to read them:
+#   secret_key, database_url, migration_database_url, redis_url,
+#     bootstrap_admin_password  -> uid 10001 (api/migrate)
+#   db_bootstrap_password, app_db_password -> uid 70 (postgres)
+#   redis_password -> uid 999 (redis)
+# Either chown files to those container UIDs (mode 0400) or keep the secrets
+# directory root-only (0700) and make the files world-readable (0444).
+
+name: filmoteka-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  migrate:
+    # Same image as api; build it via the api service (or pass API_IMAGE).
+    image: ${API_IMAGE:-filmoteka-api:prod}
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: production
+      ALLOWED_HOSTS: ${PUBLIC_HOSTNAME:-localhost}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      SECRET_KEY_FILE: /run/secrets/secret_key
+      DATABASE_URL_FILE: /run/secrets/migration_database_url
+      REDIS_URL_FILE: /run/secrets/redis_url
+    secrets:
+      - secret_key
+      - migration_database_url
+      - redis_url
+    networks:
+      - data
+    logging: *default-logging
+    mem_limit: ${MIGRATE_MEM_LIMIT:-512m}
+    cpus: ${MIGRATE_CPUS:-1.0}
+    pids_limit: 128
+
+  db:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    # Official image's postgres user (uid/gid 70). Named volume is initialized
+    # with the image's ownership; rootfs is read-only with tmpfs for socket/tmp.
+    user: "70:70"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /var/run/postgresql:size=16m,mode=1777
+    environment:
+      POSTGRES_USER: filmoteka
+      POSTGRES_DB: filmoteka
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_bootstrap_password
+    secrets:
+      - db_bootstrap_password
+      - app_db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U filmoteka -d filmoteka"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    mem_limit: ${DB_MEM_LIMIT:-1g}
+    cpus: ${DB_CPUS:-1.5}
+    pids_limit: 256
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    restart: unless-stopped
+    # Official redis:7-alpine has a redis user (uid 999). No persistence:
+    # Redis stores rate-limit counters only, all durable state is PostgreSQL.
+    user: "redis"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'bind 0.0.0.0\nprotected-mode yes\nrequirepass %s\n' \
+          "$$(cat /run/secrets/redis_password)" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --save "" --appendonly no
+    secrets:
+      - redis_password
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    logging: *default-logging
+    mem_limit: ${REDIS_MEM_LIMIT:-256m}
+    cpus: ${REDIS_CPUS:-0.5}
+    pids_limit: 128
+
+  api:
+    image: ${API_IMAGE:-filmoteka-api:prod}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: production
+      ALLOWED_HOSTS: ${PUBLIC_HOSTNAME:-localhost}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      # Production migrations run in the one-shot `migrate` service.
+      RUN_MIGRATIONS: "0"
+      PASSWORD_MIN_LENGTH: "15"
+      ALLOW_REGISTRATION: "false"
+      REQUIRE_AUTH_FOR_CONTENT: "true"
+      CSRF_PROTECTION_ENABLED: "true"
+      SESSION_COOKIE_SECURE: "true"
+      RATE_LIMIT_ENABLED: "true"
+      LIBRARY_SPEC_PATH: /app/specs/library.yaml
+      LIBRARY_ROOT: /media/library
+      POSTERS_DIR: /app/media/posters
+      BACKUP_DIR: /backups
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+      SECRET_KEY_FILE: /run/secrets/secret_key
+      DATABASE_URL_FILE: /run/secrets/database_url
+      REDIS_URL_FILE: /run/secrets/redis_url
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD_FILE: /run/secrets/bootstrap_admin_password
+      # Optional external providers (not stored as Compose secrets).
+      OMDB_API_KEY: ${OMDB_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    secrets:
+      - secret_key
+      - database_url
+      - redis_url
+      - bootstrap_admin_password
+    volumes:
+      - poster_cache:/app/media/posters
+      - ${LIBRARY_ROOT:-./media/library}:/media/library:ro
+      - ./specs:/app/specs:ro
+      - backups:/backups
+    networks:
+      - edge
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=3).status == 200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *default-logging
+    mem_limit: ${API_MEM_LIMIT:-1g}
+    cpus: ${API_CPUS:-2.0}
+    pids_limit: 256
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2-alpine}
+    restart: unless-stopped
+    # The official Caddy image has no non-root user and writes ACME state to
+    # /data and config autosave to /config. Keep uid 0 but drop all
+    # capabilities except binding ports 80/443, with a read-only rootfs.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-80}:80"
+      - "${HTTPS_BIND:-0.0.0.0}:${HTTPS_PORT:-443}:443"
+    volumes:
+      - type: bind
+        source: ${CADDYFILE:-docker/Caddyfile.prod}
+        target: /etc/caddy/Caddyfile
+        read_only: true
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:2019/config/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+    mem_limit: ${CADDY_MEM_LIMIT:-128m}
+    cpus: ${CADDY_CPUS:-0.5}
+    pids_limit: 128
+
+networks:
+  # Public-facing network between Caddy and the API. Not internal because
+  # Caddy needs outbound access for ACME (Let's Encrypt).
+  edge:
+    driver: bridge
+  # Internal-only network: API + PostgreSQL + Redis. No host ports, no
+  # external routing.
+  data:
+    driver: bridge
+    internal: true
+
+volumes:
+  pgdata:
+  poster_cache:
+  backups:
+  caddy_data:
+  caddy_config:
+
+secrets:
+  secret_key:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/secret_key
+  database_url:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/database_url
+  migration_database_url:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/migration_database_url
+  redis_url:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/redis_url
+  db_bootstrap_password:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/db_bootstrap_password
+  app_db_password:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/app_db_password
+  redis_password:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/redis_password
+  bootstrap_admin_password:
+    file: ${SECRETS_DIR:-/etc/filmoteka/secrets}/bootstrap_admin_password

@@ -2467,7 +2467,22 @@
 
   **Verify:** unit-тесты настроек/семафора; integration race start_watch; миграции.
 
-- [ ] **PROD-009** Production Compose, hardening образов и Caddy HTTPS.
+- [x] **PROD-009** Production Compose, hardening образов и Caddy HTTPS.
+
+  **Сделано (2026-12-20):** `docker-compose.prod.yml` (Caddy публикует только
+  HTTP/HTTPS с настраиваемыми bind/port для staging; api/db/redis без портов,
+  внутренняя сеть data internal; секреты-файлы; non-root 10001 для api/migrate,
+  postgres uid 70, redis uid 999; read_only/cap_drop/no-new-privileges/tmpfs;
+  mem/cpu/pids limits; healthchecks; одноразовый migrate-сервис; runtime-роль
+  filmoteka_app через `docker/postgres/init-app-role.sh`; Redis с requirepass);
+  `docker/Caddyfile.prod` (SITE_ADDRESS/ACME, timeouts, request_body 4MB,
+  security headers + HSTS + CSP, reverse_proxy api:8000, логи JSON);
+  `Dockerfile.api`/`Dockerfile.worker` non-root + PYTHONDONTWRITEBYTECODE;
+  `entrypoint-api.sh` (exec переданной команды для migrate, один uvicorn
+  worker, proxy-headers, без server header); `.dockerignore` расширен.
+  Проверено: `docker compose config` (dev и prod с временными секретами),
+  `caddy validate`, `bash -n`/`sh -n`, живые backup/restore-скрипты.
+  См. docs/progress.md.
 
   **Scope:** `docker-compose.prod.yml` (Caddy 80/443, API без published ports, db/redis
   только internal-сеть, секреты-файлы, non-root/read-only/cap_drop/no-new-privileges/

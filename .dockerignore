@@ -1,6 +1,7 @@
 .venv/
 .git/
 media/
+backups/
 tests/
 docs/
 .qwen/
@@ -8,8 +9,12 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
+htmlcov/
 .env
+*.sql
 *.pyc
+*.pyo
 *.egg-info/
 dist/
 build/

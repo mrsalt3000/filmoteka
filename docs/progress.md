@@ -4205,3 +4205,44 @@
   `docs/progress.md`.
 - Checks: `pytest tests/unit/test_logging_redaction.py tests/integration/test_observability.py tests/integration/test_auth.py tests/integration/test_admin.py -q` → 151 passed (после финальной правки ожидания в unit-тесте — 10/10 observability-тестов); `ruff` и `mypy` по изменённым файлам → clean.
 - Next task: PROD-009/010 — забрать результаты фоновых агентов, проверить и закоммитить.
+
+## Task Report: PROD-009 — 2026-12-20
+
+- Status: `done`
+- Summary: production Compose, hardening образов и Caddy HTTPS.
+  - `docker-compose.prod.yml`: только Caddy публикует `HTTP_PORT/HTTPS_PORT`
+    (bind настраивается для staging); API без 8000 наружу; db/redis только в
+    internal-сети `data`; edge-сеть только Caddy↔API; секреты через top-level
+    `secrets` из `${SECRETS_DIR}`; API/migrate — uid 10001, read_only, cap_drop
+    ALL, no-new-privileges, tmpfs /tmp, лимиты mem/cpu/pids, volume posters,
+    RO-библиотека и specs; migrate-сервис `alembic upgrade head` с
+    service_completed_successfully; api RUN_MIGRATIONS=0, ENVIRONMENT=production,
+    ALLOWED_HOSTS/PASSWORD_MIN_LENGTH=15/ALLOW_REGISTRATION=false/CSRF/rate limit/
+    secure cookie/DB pool/job limits, `*_FILE` для секретов; db — postgres:16-
+    alpine uid 70 с read-only и init-скриптом роли `filmoteka_app` (DML +
+    default privileges, без superuser/CREATE); redis:7-alpine uid 999 с
+    requirepass из секрета, без персистентности; caddy:2-alpine с
+    NET_BIND_SERVICE, read_only, volumes data/config, healthcheck.
+  - `docker/Caddyfile.prod`: SITE_ADDRESS/ACME, HTTP->HTTPS, timeouts
+    (write 0 для стриминга), request_body 4MB, X-Content-Type-Options/
+    X-Frame-Options/Referrer-Policy/Permissions-Policy/HSTS/CSP, `-Server`,
+    reverse_proxy api:8000 с X-Real-IP (XFF/XFP Caddy ставит сам), JSON-лог.
+  - `docker/Dockerfile.api`: non-root app 10001, PYTHONDONTWRITEBYTECODE,
+    python:3.12-slim, ffmpeg/postgresql-client, `/entrypoint.sh`; `Dockerfile.worker`
+    тоже non-root; `entrypoint-api.sh`: exec переданной команды (migrate),
+    dev-миграции при RUN_MIGRATIONS!=0, uvicorn одним worker с proxy-headers,
+    forwarded-allow-ips '*' (порт не опубликован), no-server-header.
+  - `.dockerignore`: исключены .env, backups, тесты, docs, .qwen, caches, media,
+    sqldumps; `docker/` нужен для сборки (исключён только `.docker/`).
+  - Исправлены мелочи после проверки: healthcheck Caddy по `localhost:2019`,
+    убраны лишние предупреждающие `header_up X-Forwarded-For/Proto`, права
+    `chmod 755` на entrypoint.
+- Changed files (commit): `docker-compose.prod.yml`, `docker/Caddyfile.prod`,
+  `docker/Dockerfile.api`, `docker/Dockerfile.worker`, `docker/entrypoint-api.sh`,
+  `docker/postgres/init-app-role.sh`, `.dockerignore`, `agent-tasklist.md`,
+  `docs/progress.md`.
+- Checks: `docker compose -f docker-compose.prod.yml config` с временным
+  SECRETS_DIR → OK, `docker compose -f docker-compose.yml config` → OK;
+  `caddy validate` для Caddyfile.prod → Valid configuration; `bash -n`/`sh -n`
+  всех скриптов → OK. Полный запуск образа и TLS проверяются в PROD-015.
+- Next task: PROD-010 — production backup/restore (агент завершил, проверить и закоммитить).
