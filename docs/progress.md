@@ -3928,3 +3928,37 @@
   - Мелкие пробелы покрытия: ограниченность чтения тела, 429 с пустым/не-JSON телом, `_omdb_request(..., cancel_event)` без context; лёгкая тайминг-зависимость cancel-теста с `max_workers=1`
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006 (изоляция integration-тестов от сети, writer постеров сериалов, SSRF-hardening)
+
+## Task Report: POSTER-008 — 2026-12-20
+
+- Status: `done`
+- Summary: Закрыты хвосты POSTER-006 — integration-тесты изолированы от сети, сериальные постеры явно задокументированы, скачивание постеров защищено от SSRF.
+  - `tests/integration/conftest.py`: autouse `_block_poster_network` (`poster_cache.urlopen` → `URLError("network disabled in integration tests")`; `_resolve_host` детерминированный без DNS: литеральные IP классифицируются по-настоящему, `localhost`→127.0.0.1, вымышленные хосты→публичный 93.184.216.34) и `_no_real_omdb_key` (`settings.omdb_api_key=None`, чтобы реальный ключ из `.env` не вызывал OMDB; тесты со своим патчем перекрывают). Временным guard-плагином подтверждено: внешних DNS/HTTP-обращений в integration-тестах нет.
+  - Сериальные постеры: выбран вариант «явно задокументированы как не поддерживаемые автоматически» — `Series.poster_url` не заполняется, OMDB/`cache_poster("series", ...)` не вызываются; `/posters/series/{id}` отдаёт файл только если он есть в кэше, иначе 404; фронтенд-фолбэк сохранён. Документация в docstring `Series`/`Series.poster_url` (`models.py`), `api/posters.py`, `api/series.py`; integration-тест `TestSeriesPostersNotSupported`.
+  - `poster_cache.py` SSRF-hardening: `_resolve_host` (`socket.getaddrinfo`), `_is_public_address` (разворачивает IPv4-mapped IPv6; отклоняет private/loopback/link-local/multicast/reserved/unspecified), `_validate_poster_url` (только http/https, непустой host, резолв, ЛЮБОЙ непубличный адрес → отклонение) — до ретраев, `STATUS_PERMANENT`, `urlopen` не вызывается. Редиректы: `_NoRedirectHandler` + собственный opener, ручное следование 301/302/303/307/308 через `_open_with_safe_redirects` с проверкой каждого hop и `MAX_REDIRECTS=5`; `file://`/`ftp://`/приватные адреса отклоняются, http→https и относительные Location работают.
+- Changed files:
+  - `src/filmoteka/infrastructure/poster_cache.py`
+  - `src/filmoteka/domain/catalog/models.py`
+  - `src/filmoteka/api/posters.py`
+  - `src/filmoteka/api/series.py`
+  - `tests/integration/conftest.py`
+  - `tests/integration/test_posters.py` (+1 тест сериалов)
+  - `tests/unit/test_poster_cache.py` (+26 unit)
+  - `agent-tasklist.md` (POSTER-008 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 322 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_posters.py -q`: 20 passed; `test_admin.py`: 107 passed; `test_importing.py`: 40 passed (оба прежних OMDB-падения зелёные после изоляции ключа); `test_import_progress.py`: 6 passed
+  - Полный integration: 48 failed / 317 passed — тот же набор падений, что на baseline HEAD (48 failed / 316 passed), регрессий нет
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет
+  - Живой стенд (локальный HTTPServer + точечное разрешение 127.0.0.1): относительный редирект скачался, `file://` и `http://10.0.0.1` отклонены; guard-плагин подтвердил отсутствие внешней сети в integration-тестах
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - DNS rebinding / TOCTOU: хост резолвится при проверке и повторно при connect (не пинится IP) — для домашнего сервиса приемлемо
+  - Защита редиректов завязана на собственный opener/`urlopen` в `poster_cache.py` — не заменять на стандартный `urllib.request.urlopen`
+  - Autouse-guard блокирует только `poster_cache.urlopen` и OMDB-ключ; другие внешние вызовы `urllib` (admin/users/health/deepseek) глобально не заблокированы, но в текущем наборе тестов не вызываются
+  - Тестовый mock-резолвер классифицирует `localhost.`/legacy-формы как публичные (на проде реальный резолвер отклоняет)
+  - Нет отдельных unit-кейсов для 303/307/308 (покрыты живым прогоном)
+  - Опциональный короткий connect-таймаут/предохранитель при серии ошибок CDN не делался
+- Next task:
+  - Открытых задач в тасклисте нет; постеры для оставшихся фильмов ждут сброса квоты OMDB / нового ключа / альтернативного источника

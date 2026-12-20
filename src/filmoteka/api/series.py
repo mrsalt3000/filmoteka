@@ -1,6 +1,12 @@
 # ruff: noqa: B008  FastAPI requires Depends() in function signatures
 
-"""Series API endpoints — list, detail, and episode browsing."""
+"""Series API endpoints — list, detail, and episode browsing.
+
+Series-level posters are not supported automatically: ``Series.poster_url``
+is returned as-is and is never populated by the import pipeline (no OMDB
+lookup / ``cache_poster("series", ...)`` call).  Clients should rely on the
+placeholder fallback when it is ``null``.
+"""
 
 from __future__ import annotations
 

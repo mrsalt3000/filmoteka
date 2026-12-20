@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import socket
 from http.client import BadStatusLine, RemoteDisconnected
 from pathlib import Path
 from typing import Any
@@ -49,12 +51,28 @@ class _FakeResponse:
         return chunk
 
 
+def _fake_getaddrinfo(
+    host: str, port: object, *args: object, **kwargs: object
+) -> list[tuple[Any, ...]]:
+    """Deterministic resolver: literal IPs as-is, names -> public test IP."""
+    try:
+        ipaddress.ip_address(host)
+        address = host
+    except ValueError:
+        address = "93.184.216.34"
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    sockaddr = (address, 0, 0, 0) if family == socket.AF_INET6 else (address, 0)
+    return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+
 @pytest.fixture(autouse=True)
 def _posters_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "posters"
     monkeypatch.setattr(settings, "posters_dir", root)
     # Keep retry tests fast: no real backoff sleeps.
     monkeypatch.setattr(poster_cache, "RETRY_BACKOFF_SECONDS", 0.0)
+    # Never resolve poster hostnames against real DNS in unit tests.
+    monkeypatch.setattr(poster_cache.socket, "getaddrinfo", _fake_getaddrinfo)
     return root
 
 
@@ -475,3 +493,336 @@ def test_backoff_sleeps_between_attempts(
     assert result.status == poster_cache.STATUS_TRANSIENT
     # Two retries after three attempts: 0.5s then 1.0s (capped).
     assert sleeps == [0.5, 1.0]
+
+
+# ---------------------------------------------------------------------------
+# POSTER-008 — SSRF hardening: URL/IP validation and redirect checks
+# ---------------------------------------------------------------------------
+
+
+def _patch_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: dict[str, list[str]],
+    *,
+    default: str | None = "93.184.216.34",
+) -> None:
+    """Install a fake ``socket.getaddrinfo`` with a per-host mapping."""
+
+    def fake_getaddrinfo(
+        host: str, port: object, *args: object, **kwargs: object
+    ) -> list[tuple[Any, ...]]:
+        if host in mapping:
+            addresses = mapping[host]
+        else:
+            try:
+                ipaddress.ip_address(host)
+                addresses = [host]
+            except ValueError:
+                if default is None:
+                    raise socket.gaierror(
+                        socket.EAI_NONAME, "Name or service not known",
+                    ) from None
+                addresses = [default]
+        results: list[tuple[Any, ...]] = []
+        for address in addresses:
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            sockaddr = (
+                (address, 0, 0, 0) if family == socket.AF_INET6 else (address, 0)
+            )
+            results.append(
+                (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr),
+            )
+        return results
+
+    monkeypatch.setattr(poster_cache.socket, "getaddrinfo", fake_getaddrinfo)
+
+
+def _forbidden_urlopen(*_args: Any, **_kwargs: Any) -> _FakeResponse:
+    raise AssertionError("network request must not be attempted")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/poster.jpg",
+        "http://10.0.0.1/poster.jpg",
+        "http://172.16.0.1/poster.jpg",
+        "http://192.168.1.1/poster.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/poster.jpg",
+        "http://224.0.0.1/poster.jpg",
+        "http://[::1]/poster.jpg",
+        "http://[fc00::1]/poster.jpg",
+        "http://[fe80::1]/poster.jpg",
+        "http://[::ffff:127.0.0.1]/poster.jpg",
+    ],
+)
+def test_rejects_non_public_literal_ip_without_network(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(poster_cache, "urlopen", _forbidden_urlopen)
+
+    result = cache_poster_result("film", 1, url)
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.path is None
+    assert result.attempts == 0
+    assert result.error is not None
+    assert "non-public address" in result.error
+
+
+def test_rejects_localhost_via_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_resolver(monkeypatch, {"localhost": ["127.0.0.1"]})
+    monkeypatch.setattr(poster_cache, "urlopen", _forbidden_urlopen)
+
+    result = cache_poster_result("film", 1, "http://localhost/poster.jpg")
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 0
+    assert result.error is not None
+    assert "non-public address 127.0.0.1" in result.error
+
+
+def test_rejects_domain_resolving_to_private_ip(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_resolver(monkeypatch, {"internal.example": ["10.1.2.3"]})
+    monkeypatch.setattr(poster_cache, "urlopen", _forbidden_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://internal.example/poster.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.path is None
+    assert result.attempts == 0
+    assert result.error is not None
+    assert "non-public address 10.1.2.3" in result.error
+
+
+def test_rejects_host_with_any_non_public_address(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_resolver(
+        monkeypatch,
+        {"mixed.example": ["93.184.216.34", "10.0.0.5"]},
+    )
+    monkeypatch.setattr(poster_cache, "urlopen", _forbidden_urlopen)
+
+    result = cache_poster_result("film", 1, "https://mixed.example/poster.jpg")
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 0
+    assert result.error is not None
+    assert "non-public address 10.0.0.5" in result.error
+
+
+def test_rejects_unresolvable_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_resolver(monkeypatch, {}, default=None)
+    monkeypatch.setattr(poster_cache, "urlopen", _forbidden_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://nowhere.invalid/poster.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 0
+    assert result.error is not None
+    assert "cannot resolve host" in result.error
+
+
+def test_allows_public_domain_and_public_literal_ip(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_resolver(
+        monkeypatch,
+        {"public.example": ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]},
+    )
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        return _FakeResponse(b"public-bytes", "image/jpeg")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    domain_result = cache_poster_result(
+        "film", 1, "https://public.example/poster.jpg",
+    )
+    ip_result = cache_poster_result("film", 2, "http://93.184.216.34/2.jpg")
+
+    assert domain_result.status == poster_cache.STATUS_CACHED
+    assert ip_result.status == poster_cache.STATUS_CACHED
+    assert calls == [
+        "https://public.example/poster.jpg",
+        "http://93.184.216.34/2.jpg",
+    ]
+    assert (_posters_dir / "film_1.jpg").exists()
+    assert (_posters_dir / "film_2.jpg").exists()
+
+
+def _redirect_error(
+    location: str | None,
+    *,
+    code: int = 302,
+    url: str = "https://cdn.example/start.jpg",
+) -> HTTPError:
+    headers = {"Location": location} if location is not None else None
+    return HTTPError(url, code, "Found", headers, None)
+
+
+def test_follows_http_to_https_redirect_on_public_host(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        if len(calls) == 1:
+            raise _redirect_error(
+                "https://cdn.example/final.jpg", url=req.full_url,
+            )
+        return _FakeResponse(b"redirected-bytes", "image/jpeg")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "http://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_CACHED
+    assert result.attempts == 1
+    assert result.path == _posters_dir / "film_1.jpg"
+    assert result.path.read_bytes() == b"redirected-bytes"
+    assert calls == [
+        "http://cdn.example/start.jpg",
+        "https://cdn.example/final.jpg",
+    ]
+
+
+def test_follows_relative_redirect(
+    _posters_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        if len(calls) == 1:
+            raise _redirect_error("/assets/final.jpg", code=301, url=req.full_url)
+        return _FakeResponse(b"relative-bytes", "image/jpeg")
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_CACHED
+    assert calls == [
+        "https://cdn.example/start.jpg",
+        "https://cdn.example/assets/final.jpg",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target", "error_part"),
+    [
+        ("file:///etc/passwd", "unsupported URL"),
+        ("ftp://cdn.example/poster.jpg", "unsupported URL"),
+        ("http://127.0.0.1/poster.jpg", "non-public address 127.0.0.1"),
+        ("http://[::1]/poster.jpg", "non-public address ::1"),
+        ("http://169.254.169.254/latest/meta-data/", "non-public address"),
+    ],
+)
+def test_rejects_unsafe_redirect_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    error_part: str,
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _redirect_error(target, url=req.full_url)
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.path is None
+    assert result.attempts == 1
+    # Only the initial request happened; the unsafe hop was never requested.
+    assert calls == ["https://cdn.example/start.jpg"]
+    assert result.error is not None
+    assert "unsafe redirect" in result.error
+    assert error_part in result.error
+
+
+def test_rejects_redirect_to_domain_resolving_to_private_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_resolver(monkeypatch, {"internal.example": ["192.168.10.20"]})
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _redirect_error(
+            "http://internal.example/secret.jpg", url=req.full_url,
+        )
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 1
+    assert calls == ["https://cdn.example/start.jpg"]
+    assert result.error is not None
+    assert "non-public address 192.168.10.20" in result.error
+
+
+def test_redirect_loop_is_bounded_and_permanent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _redirect_error("/next.jpg", url=req.full_url)
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 1
+    assert result.error is not None
+    assert "too many redirects" in result.error
+    assert len(calls) == poster_cache.MAX_REDIRECTS + 1
+
+
+def test_redirect_without_location_is_permanent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_urlopen(req: Request, timeout: float = 0) -> _FakeResponse:
+        calls.append(req.full_url)
+        raise _redirect_error(None, url=req.full_url)
+
+    monkeypatch.setattr(poster_cache, "urlopen", fake_urlopen)
+
+    result = cache_poster_result(
+        "film", 1, "https://cdn.example/start.jpg",
+    )
+
+    assert result.status == poster_cache.STATUS_PERMANENT
+    assert result.attempts == 1
+    assert len(calls) == 1

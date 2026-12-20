@@ -105,6 +105,26 @@ class TestPosterEndpoint:
         assert resp.content == b"png-data"
 
 
+class TestSeriesPostersNotSupported:
+    """Series posters are documented as not fetched/cached automatically."""
+
+    def test_series_poster_url_is_null_and_endpoint_404_without_file(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        from filmoteka.domain.catalog.models import Series
+
+        series = Series(title="No Poster Series")
+        db_session.add(series)
+        db_session.commit()
+        db_session.refresh(series)
+
+        assert series.poster_url is None
+        detail = client.get(f"/series/{series.id}")
+        assert detail.status_code == 200
+        assert detail.json()["poster_url"] is None
+        assert client.get(f"/posters/series/{series.id}").status_code == 404
+
+
 class TestFillMissingCachesPoster:
     """_run_fill_missing downloads the poster and the endpoint serves it."""
 

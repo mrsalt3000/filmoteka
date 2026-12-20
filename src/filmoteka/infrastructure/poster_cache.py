@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import ipaddress
 import logging
 import os
+import socket
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from filmoteka.infrastructure.settings import settings
 
@@ -47,6 +50,12 @@ POSTER_SUFFIXES: tuple[str, ...] = (".jpg", ".png", ".webp", ".gif")
 MAX_POSTER_BYTES = 5 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 10
 _CHUNK_SIZE = 64 * 1024
+
+# Redirects are followed manually (see :func:`_open_with_safe_redirects`) so
+# every hop is validated before a connection is made.  ``MAX_REDIRECTS`` bounds
+# the chain; ordinary http->https CDN redirects are still allowed.
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 # Retries for transient download failures (timeouts, connection errors,
 # malformed HTTP responses, HTTP 429/5xx).  Permanent failures — HTTP 404/410
@@ -78,6 +87,97 @@ class PosterFetchResult:
 
 class _PosterPayloadError(Exception):
     """Non-retryable failure while validating the downloaded payload."""
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Redirect handler that never follows redirects automatically.
+
+    Automatic following would bypass URL validation for intermediate hops
+    (for example a public URL redirecting to a private address or
+    ``file://``).  :func:`_open_with_safe_redirects` handles redirects one
+    hop at a time instead.
+    """
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
+
+
+def urlopen(request: Request, timeout: float = DOWNLOAD_TIMEOUT_SECONDS) -> Any:
+    """Open *request* without following redirects (single validated hop)."""
+    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
+def _resolve_host(host: str) -> list[str]:
+    """Resolve *host* to IP address strings using the system resolver."""
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    addresses: list[str] = []
+    for info in infos:
+        address = str(info[4][0])
+        if address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+def _is_public_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return ``True`` only for globally routable unicast addresses."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (
+        address.is_global
+        and not address.is_private
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+    )
+
+
+def _validate_poster_url(url: str) -> str | None:
+    """Return a reason string if *url* must not be fetched, else ``None``.
+
+    Only ``http``/``https`` URLs whose host resolves exclusively to public
+    addresses are allowed.  Private, loopback, link-local, multicast, reserved
+    and unspecified addresses are rejected (SSRF hardening), as are empty or
+    unresolvable hosts.  Literal IPs are resolved/checked the same way as
+    domain names.
+    """
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return "invalid URL"
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "unsupported URL"
+    if not host:
+        return "missing host"
+    try:
+        addresses = _resolve_host(host)
+    except (OSError, ValueError) as exc:
+        return f"cannot resolve host {host!r}: {exc}"
+    if not addresses:
+        return f"host {host!r} resolved to no addresses"
+    for raw_address in addresses:
+        try:
+            address = ipaddress.ip_address(raw_address)
+        except ValueError:
+            return f"invalid address {raw_address!r} for host {host!r}"
+        if not _is_public_address(address):
+            return f"non-public address {raw_address} for host {host!r}"
+    return None
 
 
 def _posters_root() -> Path:
@@ -151,16 +251,54 @@ def _retry_delay(attempt: int) -> float:
     return min(RETRY_MAX_BACKOFF_SECONDS, base * (2 ** (attempt - 1)))
 
 
+def _open_with_safe_redirects(url: str) -> Any:
+    """Open *url*, following redirects manually with validation per hop.
+
+    Each redirect target is checked with :func:`_validate_poster_url` before
+    it is requested: only ``http``/``https`` to public addresses is allowed,
+    and the chain is bounded by :data:`MAX_REDIRECTS`.  Unsafe or excessive
+    redirects raise :class:`_PosterPayloadError` (permanent, not retried).
+    """
+    current_url = url
+    for redirect_count in range(MAX_REDIRECTS + 1):
+        request = Request(current_url, headers={"User-Agent": "Filmoteka/0.1"})
+        try:
+            return urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS)  # noqa: S310
+        except HTTPError as exc:
+            if exc.code not in _REDIRECT_STATUSES:
+                raise
+            location = (
+                exc.headers.get("Location")
+                if exc.headers is not None
+                else None
+            )
+            with contextlib.suppress(Exception):
+                exc.close()
+            if not location:
+                raise
+            if redirect_count >= MAX_REDIRECTS:
+                raise _PosterPayloadError(
+                    f"too many redirects (limit {MAX_REDIRECTS})",
+                ) from exc
+            next_url = urljoin(current_url, location)
+            reason = _validate_poster_url(next_url)
+            if reason is not None:
+                raise _PosterPayloadError(
+                    f"unsafe redirect to {next_url!r}: {reason}",
+                ) from exc
+            current_url = next_url
+    raise _PosterPayloadError(f"too many redirects (limit {MAX_REDIRECTS})")
+
+
 def _download_once(stem: str, url: str) -> Path:
     """Fetch *url* once and atomically store it under *stem*.
 
     Returns the saved path.  Network errors propagate unchanged; invalid
-    payloads raise :class:`_PosterPayloadError`.
+    payloads and unsafe redirects raise :class:`_PosterPayloadError`.
     """
     tmp_path: Path | None = None
     try:
-        request = Request(url, headers={"User-Agent": "Filmoteka/0.1"})
-        with urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:  # noqa: S310
+        with _open_with_safe_redirects(url) as resp:
             content_type = _normalise_content_type(resp.headers.get("Content-Type"))
             suffix = ALLOWED_CONTENT_TYPES.get(content_type)
             if suffix is None:
@@ -234,10 +372,13 @@ def cache_poster_result(
             STATUS_PERMANENT, error="invalid kind/id or empty URL",
         )
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        _logger.warning("Poster cache: unsupported URL for %s: %r", stem, url)
-        return PosterFetchResult(STATUS_PERMANENT, error="unsupported URL")
+    unsafe_reason = _validate_poster_url(url)
+    if unsafe_reason is not None:
+        _logger.warning(
+            "Poster cache: rejected URL for %s (%s): %r",
+            stem, unsafe_reason, url,
+        )
+        return PosterFetchResult(STATUS_PERMANENT, error=unsafe_reason)
 
     max_attempts = max(1, DOWNLOAD_ATTEMPTS)
     for attempt in range(1, max_attempts + 1):

@@ -23,6 +23,12 @@ def get_poster(kind: str, entity_id: int) -> FileResponse:
     Public (no auth), just like the other image/media endpoints.  File
     names are derived only from the whitelisted *kind* and integer
     *entity_id* — no client-supplied path is ever used.
+
+    Film posters are fetched and cached by the import/poster jobs.  Series
+    posters are not fetched automatically (``Series.poster_url`` is never
+    populated by the application): this endpoint only serves a
+    ``series_<id>.<ext>`` file if one exists in the local cache, and returns
+    404 otherwise, so the frontend falls back to ``poster_url`` / placeholder.
     """
     if kind not in ALLOWED_KINDS:
         raise HTTPException(

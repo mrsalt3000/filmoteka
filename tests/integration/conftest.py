@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Generator
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 from sqlalchemy import Engine, create_engine, text
@@ -102,6 +104,49 @@ def _no_poster_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     from filmoteka.infrastructure import poster_cache
 
     monkeypatch.setattr(poster_cache, "RETRY_BACKOFF_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_omdb_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ignore any real OMDB key from ``.env`` during integration tests.
+
+    Tests that exercise OMDB paths patch ``settings.omdb_api_key`` (and the
+    provider functions) themselves; everything else must not issue real
+    OMDB requests just because a developer has a key in ``.env``.
+    """
+    monkeypatch.setattr(settings, "omdb_api_key", None)
+
+
+@pytest.fixture(autouse=True)
+def _block_poster_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep integration tests off the network for poster downloads.
+
+    Poster URLs in tests often use fictional hosts (``cdn.example``,
+    ``img``) or external-looking URLs.  By default the downloader's
+    ``urlopen`` raises ``URLError`` and host resolution returns a fake
+    public address, so neither DNS nor HTTP requests leave the test
+    process.  Tests that need a fake success or a specific scenario can
+    override ``poster_cache.urlopen`` (and/or ``_resolve_host``) with
+    ``monkeypatch``/``patch`` inside the test — that override is applied
+    after this autouse fixture and wins for the duration of the test.
+    """
+    from filmoteka.infrastructure import poster_cache
+
+    def _blocked_urlopen(*_args: object, **_kwargs: object) -> object:
+        raise URLError("network disabled in integration tests")
+
+    def _fake_resolve_host(host: str) -> list[str]:
+        # Literal IPs keep their real classification (private ones are still
+        # rejected); fictional hostnames resolve to a public documentation IP.
+        try:
+            return [str(ipaddress.ip_address(host))]
+        except ValueError:
+            if host in ("localhost", "localhost.localdomain"):
+                return ["127.0.0.1"]
+            return ["93.184.216.34"]
+
+    monkeypatch.setattr(poster_cache, "urlopen", _blocked_urlopen)
+    monkeypatch.setattr(poster_cache, "_resolve_host", _fake_resolve_host)
 
 
 @pytest.fixture

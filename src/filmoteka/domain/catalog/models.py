@@ -71,7 +71,14 @@ film_person = Table(
 
 
 class Series(Base):
-    """A TV series / show that groups multiple episode Films."""
+    """A TV series / show that groups multiple episode Films.
+
+    Series-level posters are not supported automatically: the import pipeline
+    never populates :attr:`poster_url` (it stays ``NULL``) and no OMDB lookup
+    or ``cache_poster("series", ...)`` call is made for a series.  The poster
+    endpoint can still serve a manually placed ``series_<id>.<ext>`` file;
+    otherwise the frontend shows a placeholder.
+    """
 
     __tablename__ = "series"
 
