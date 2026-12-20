@@ -911,8 +911,6 @@
 
   (Уже реализовано в `1083ffb` — не было отмечено `[x]`.)
 
-- [ ] **BUGFIX-015**
-
 - [x] **BUGFIX-013** Транскодинг — Permission denied при overwrite оригинала; сохранять результат с постфиксом .tr.
 
   Проблема: ``temp_path.replace(path)`` в ``_run_transcode_audio()``
@@ -1256,6 +1254,23 @@
 
   Добавлен `.filter(MovieEdition.film_id == f.id)` вместо `.all()`.
   85 integration тестов проходят.
+
+- [x] **BUGFIX-030** — Сканирование не видит библиотеку на диске D: (WSL + LIBRARY_ROOT + лимит размера).
+
+  **Причина:** смонтированный в WSL `/mnt/d` (9p/drvfs, внешний USB-диск) отдавал
+  `No such device`; приложение смотрело в `LIBRARY_ROOT=/mnt/h/downloads`, где
+  единственный файл 97 ГБ пропускался лимитом `max_file_size_gb=50`.
+
+  **Сделано (2026-12-20):** `/mnt/d` (и `/mnt/i`) перемонтированы из Windows-хоста
+  через root-WSL (`umount /mnt/d; mount -t drvfs D: /mnt/d`); `.env`:
+  `LIBRARY_ROOT=/mnt/d/Filmoteka`; `specs/library.yaml`: `max_file_size_gb: 100`
+  (в библиотеке один релиз 53,9 ГБ). Проверено: `scan_downloads` видит
+  3368 видеофайлов (3369 минус `.tr`/`transcoded`), приложение перезапущено,
+  health 200.
+
+  **Хвост:** полный импорт 3368 файлов (ffprobe + DeepSeek + OMDB) длительный —
+  запускать осознанно; при повторном `No such device` на `/mnt/d` — перемонтировать
+  так же.
 
 
 ## 3.12. Provider migration

@@ -3713,3 +3713,28 @@
   - мелочи: `/posters/film/abc` → 422 (не 404); SPA catch-all на многозвенные пути `/posters/...` отвечает 200 HTML.
 - Next task:
   - POSTER-008 — Хвосты по приёмке POSTER-006 (изоляция тестов от сети, writer постеров сериалов, SSRF-hardening)
+
+## Task Report: BUGFIX-030 — 2026-12-20
+
+- Status: `done`
+- Summary: Сканирование библиотеки починено — приложение снова видит фильмы на диске D:.
+  - Диагноз: в WSL `/mnt/d` (drvfs/9p на внешнем USB-диске `ST4000VX`, NTFS `Filmoteka`) отдавал `No such device` при живом `D:\Filmoteka` в Windows; `/mnt/i` — так же. Приложение сканировало `LIBRARY_ROOT=/mnt/h/downloads`, где единственный файл 97 ГБ отбрасывался лимитом 50 ГБ.
+  - Перемонтирование из Windows-хоста через root-WSL: `umount /mnt/d; mount -t drvfs D: /mnt/d` (и `/mnt/i` аналогично) — доступ восстановлен.
+  - `.env`: `LIBRARY_ROOT=/mnt/d/Filmoteka` (git-ignored).
+  - `specs/library.yaml`: `max_file_size_gb: 50` → `100` (в библиотеке один релиз 53,9 ГБ; 97-ГБ файл в downloads тоже уложится).
+  - В тасклисте убран stray-дубль `- [ ] BUGFIX-015` (задача уже закрыта).
+- Changed files:
+  - `specs/library.yaml`
+  - `agent-tasklist.md` (BUGFIX-030 marked [x], убран дубль BUGFIX-015)
+  - `docs/progress.md` (this report)
+  - `.env` (git-ignored: LIBRARY_ROOT)
+- Checks:
+  - `ls /mnt/d/Filmoteka` из WSL — 29 подкаталогов, файлы читаются
+  - Сервис перезапущен (`systemctl --user restart filmoteka.service`), `/health` → 200
+  - Пробный `scan_downloads` на D: (с откатом транзакции): `target_root=/mnt/d/Filmoteka`, `file_count=3368` (3369 видеофайлов Windows минус `.tr`/`transcoded`), 125 с; `import_runs` не изменился
+  - Полный импорт не запускался: 3368 × ffprobe + DeepSeek + OMDB — длительная операция
+- Known issues / хвосты:
+  - Если `/mnt/d` снова отдаст `No such device` (внешний USB-диск отключался/засыпал после старта WSL) — повторить `umount /mnt/d; mount -t drvfs D: /mnt/d` из root-WSL (из Windows: `wsl.exe -d Ubuntu -u root -e bash -lc "umount /mnt/d; mount -t drvfs D: /mnt/d"`)
+  - Полный скан 3368 файлов долгий (только обход занял ~2 мин; дальше ffprobe и внешние API)
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006
