@@ -3899,3 +3899,32 @@
   - `urlparse(url)` до `try` — синтаксически битый URL может бросить `ValueError` (ловится вызывающим admin)
 - Next task:
   - POSTER-012 — Хвосты по приёмке POSTER-011
+
+## Task Report: POSTER-012 — 2026-12-20
+
+- Status: `done`
+- Summary: Закрыты хвосты POSTER-011 — отмена внутри ретраев OMDB, инвариант кэша постера при cancel, один проход подготовки poster-job'а, краевые ретраи и детерминированные тесты параллельности.
+  - `metadata_providers.py`: `OmdbSearchCancelled` + `OmdbSearchContext(cancel_event=...)`/`is_cancelled()`; `_omdb_request` проверяет отмену до первой попытки, между попытками и в бэкоффе (`cancel_event.wait(delay)` вместо `time.sleep`); при отмене — без новых сетевых вызовов, результат не кэшируется; `quota_exhausted` проверяется до сети. `http.client.HTTPException` добавлен в транзиентные (ретраится). Не-200 ответы без `HTTPError` читают ограниченное тело (до 4096 Б): `Request limit reached!` → `OmdbQuotaExceeded` без ретраев, `Invalid API key!` → warning без ретраев, прочий 429/5xx (в т.ч. не-JSON/пустое тело) → ретрай; тело читается один раз.
+  - `admin.py`: `stop_event` создаётся до контекста и передаётся в `OmdbSearchContext(cancel_event=stop_event)`; главный цикл ждёт воркеров с таймаутом `_POSTER_CANCEL_POLL_SECONDS=0.2` и опрашивает `should_stop`, при отмене будит воркеры в ретраях; при `OmdbSearchCancelled` воркер возвращает `None` (без ошибок в `errors`), прогресс — `skipped`. После полученного результата `cache_poster` всегда вызывается до возврата результата, поэтому при cancel нет `poster_url` без попытки локального кэша. Подготовка сведена к `_prepare_poster_job(films, db)` — один `_poster_search_candidates` и один `_poster_search_info(..., candidates=...)` на фильм; `_build_poster_progress_entries`/`_lookup_poster_v2` сохранены/переведены; формат прогресса/счётчики не менялись.
+  - Тесты: +10 unit (отмена/HTTPException/quota-JSON/одиночная подготовка), +5 integration (cancel в ретраях/между lookup и cache, параллельность на `threading.Barrier(4)` + `max_active` без wall-clock-ассертов).
+- Changed files:
+  - `src/filmoteka/infrastructure/metadata_providers.py`
+  - `src/filmoteka/api/admin.py`
+  - `tests/unit/test_metadata_providers.py`
+  - `tests/integration/test_admin.py`
+  - `agent-tasklist.md` (POSTER-012 marked [x])
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 296 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_admin.py -q`: 107 passed; `test_posters.py`: 19 passed; `test_importing.py`: 38 passed, 2 failed (pre-existing, реальный OMDB_API_KEY)
+  - ruff по изменённым файлам: clean; mypy src: 57 pre-existing, новых нет
+  - Живые прогоны (temp uvicorn/БД/mock): cancel во время ретрая 503 — `OmdbSearchCancelled` через ~0.25 с, 1 запрос, вторая попытка не стартует; реальный `BadStatusLine` — 2 соединения и успех; cancel около lookup→cache — инвариант `poster_url ⇒ локальный файл` выполнен; всё временное убрано, main/dev-БД/media/posters не тронуты
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (неблокирующие):
+  - Редкий случай quota + cancel: при `quota_stopped` и одновременном `cancelled` записи уже отправленных фильмов могут остаться `processing` в `_poster_progress` до следующего job'а (job завершается корректно)
+  - Опрос `should_stop` каждые 0.2 с делает SELECT по `BackgroundJob` (до 5/с) — можно троттлить
+  - `# type: ignore[arg-type]` добавлен только на новом вызове `should_stop` (соседние — без него)
+  - При `shutdown(wait=False)` воркер может дозавершить `cache_poster`/`urlopen` в фоне после возврата job'а (БД не трогает)
+  - Мелкие пробелы покрытия: ограниченность чтения тела, 429 с пустым/не-JSON телом, `_omdb_request(..., cancel_event)` без context; лёгкая тайминг-зависимость cancel-теста с `max_workers=1`
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006 (изоляция integration-тестов от сети, writer постеров сериалов, SSRF-hardening)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import logging
+import threading
 from typing import Any
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -14,6 +16,7 @@ from filmoteka.infrastructure import metadata_providers
 from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
     OmdbQuotaExceeded,
+    OmdbSearchCancelled,
     OmdbSearchContext,
     _omdb_request,
     clean_title_for_omdb,
@@ -767,6 +770,88 @@ class TestOmdbRetries:
         assert len(final_errors) == 1
         assert final_errors[0].exc_info is not None
 
+    def test_http_exception_bad_status_line_is_retried(self) -> None:
+        """http.client.HTTPException (not OSError) is a transient retry."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=[
+                http.client.BadStatusLine("server closed connection"),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
+    def test_http_exception_exhausts_attempts_and_returns_none(self) -> None:
+        """Repeated HTTPException stops after OMDB_MAX_ATTEMPTS."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=http.client.BadStatusLine("bad status"),
+        ) as mock_urlopen:
+            result = _omdb_request(
+                {"apikey": self.API_KEY, "t": "Any"}, "Any",
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 3
+
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_non_raising_error_status_quota_json_raises_without_retry(
+        self, status: int,
+    ) -> None:
+        """Quota JSON in a non-HTTPError 429/5xx body raises immediately."""
+        quota_body = b'{"Response": "False", "Error": "Request limit reached!"}'
+        context = OmdbSearchContext()
+        with patch(
+            PATCH_TARGET, return_value=_mock_response(status, quota_body),
+        ) as mock_urlopen, pytest.raises(OmdbQuotaExceeded):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert context.quota_exhausted is True
+        assert mock_urlopen.call_count == 1
+
+    def test_non_raising_error_status_invalid_key_json_not_retried(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Invalid API key JSON in a non-HTTPError 5xx body is not retried."""
+        body = b'{"Response": "False", "Error": "Invalid API key!"}'
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER), patch(
+            PATCH_TARGET, return_value=_mock_response(503, body),
+        ) as mock_urlopen:
+            result = _omdb_request(
+                {"apikey": self.API_KEY, "t": "Any"}, "Any",
+            )
+
+        assert result is None
+        assert mock_urlopen.call_count == 1
+        assert any(
+            "invalid api key" in r.getMessage().lower()
+            for r in caplog.records
+        )
+
+    def test_non_raising_error_status_non_json_body_is_retried(self) -> None:
+        """A non-JSON 5xx body is bounded, ignored, and the status retried."""
+        with patch(
+            PATCH_TARGET,
+            side_effect=[
+                _mock_response(503, b"<html>Bad Gateway</html>"),
+                _mock_response(200, self._ok_body()),
+            ],
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY, type_="movie",
+            )
+
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 2
+
     def test_retry_delay_bounded_and_disabled_by_zero(
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -782,6 +867,123 @@ class TestOmdbRetries:
 
         monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 0.0)
         assert metadata_providers._retry_delay(1) == 0.0
+
+
+class _WaitCancelsEvent(threading.Event):
+    """Event whose first wait() call simulates cancellation during backoff."""
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.set()
+        return True
+
+
+class TestOmdbCancellation:
+    """OmdbSearchContext cancel_event stops OMDB retries and backoff waits."""
+
+    API_KEY = "test_key_cancel"
+    LOGGER = "filmoteka.infrastructure.metadata_providers"
+
+    @staticmethod
+    def _ok_body() -> bytes:
+        return (
+            b'{"Title": "My Movie", "Poster": "http://p.jpg", '
+            b'"Response": "True"}'
+        )
+
+    def test_cancel_before_first_attempt_makes_no_request_and_does_not_cache(
+        self,
+    ) -> None:
+        """Cancel before the call → OmdbSearchCancelled, zero network calls."""
+        event = threading.Event()
+        event.set()
+        context = OmdbSearchContext(cancel_event=event)
+        cleaned = CleanedTitle("My Movie", 2020)
+        with patch(PATCH_TARGET) as mock_urlopen, pytest.raises(
+            OmdbSearchCancelled,
+        ):
+            omdb_search_poster_v2(
+                cleaned, self.API_KEY, type_="movie", context=context,
+            )
+
+        assert mock_urlopen.call_count == 0
+        assert context.quota_exhausted is False
+        key = context.cache_key(cleaned.title, cleaned.year, "movie")
+        assert context.get_cached(key) == (False, None)
+
+        # Clearing the cancel flag allows a fresh lookup that is not poisoned.
+        event.clear()
+        with patch(
+            PATCH_TARGET, return_value=_mock_response(200, self._ok_body()),
+        ) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                cleaned, self.API_KEY, type_="movie", context=context,
+            )
+        assert result == ("http://p.jpg", "omdb")
+        assert mock_urlopen.call_count == 1
+
+    def test_cancel_during_backoff_aborts_wait_and_retry(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Cancel during retry backoff interrupts wait() and skips attempt 2."""
+        monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 1.0)
+        monkeypatch.setattr(
+            metadata_providers.time,
+            "sleep",
+            lambda _delay: pytest.fail("time.sleep must not be used on cancel"),
+        )
+        event = _WaitCancelsEvent()
+        context = OmdbSearchContext(cancel_event=event)
+        with patch(
+            PATCH_TARGET, side_effect=URLError("connection reset"),
+        ) as mock_urlopen, pytest.raises(OmdbSearchCancelled):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert event.is_set()
+        assert mock_urlopen.call_count == 1
+
+    def test_cancel_set_between_attempts_prevents_next_attempt(self) -> None:
+        """Cancel set by the first failure stops before the second attempt."""
+        event = threading.Event()
+
+        def side_effect(*_a: object, **_kw: object) -> object:
+            event.set()
+            raise URLError("connection reset")
+
+        context = OmdbSearchContext(cancel_event=event)
+        with patch(
+            PATCH_TARGET, side_effect=side_effect,
+        ) as mock_urlopen, pytest.raises(OmdbSearchCancelled):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert mock_urlopen.call_count == 1
+
+    def test_quota_exhausted_by_other_worker_stops_retry_without_attempt(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Shared context marked quota-exhausted → no retry attempt starts."""
+        monkeypatch.setattr(metadata_providers, "OMDB_RETRY_BASE_DELAY", 0.0)
+        context = OmdbSearchContext()
+
+        def side_effect(*_a: object, **_kw: object) -> object:
+            context.mark_quota_exhausted()
+            raise URLError("connection reset")
+
+        with patch(
+            PATCH_TARGET, side_effect=side_effect,
+        ) as mock_urlopen, pytest.raises(OmdbQuotaExceeded):
+            omdb_search_poster_v2(
+                CleanedTitle("My Movie", 2020), self.API_KEY,
+                type_="movie", context=context,
+            )
+
+        assert mock_urlopen.call_count == 1
+        assert context.quota_exhausted is True
 
 
 # ---------------------------------------------------------------------------

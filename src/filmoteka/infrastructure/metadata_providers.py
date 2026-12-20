@@ -7,6 +7,7 @@ for later review (V1-005).
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import random
@@ -38,26 +39,48 @@ class OmdbQuotaExceeded(Exception):  # noqa: N818
     """OMDB reported that the daily request quota is exhausted.
 
     Raised on ``HTTP 401`` with ``"Error": "Request limit reached!"`` (or a
-    ``200`` body carrying the same error).  Callers should stop querying
-    OMDB for the remainder of the current job instead of retrying.
+    ``200``/``429``/``5xx`` body carrying the same error).  Callers should
+    stop querying OMDB for the remainder of the current job instead of
+    retrying.
+    """
+
+
+class OmdbSearchCancelled(Exception):  # noqa: N818
+    """OMDB lookup was cancelled by the job's cancel signal.
+
+    Raised before the first attempt, between retry attempts and while
+    waiting for the retry backoff when the job's cancel event is set.  It is
+    deliberately distinct from :class:`OmdbQuotaExceeded` and network
+    failures: no result is cached and no further network calls are made.
     """
 
 
 class OmdbSearchContext:
-    """Per-job OMDB state: result cache and quota circuit breaker.
+    """Per-job OMDB state: result cache, quota breaker and cancel signal.
 
     Create one instance per import/poster job and pass it to
     :func:`omdb_search_poster_v2`.  Nothing is shared between jobs, so a
-    quota hit or cached miss never leaks across independent runs.
+    quota hit or cached miss never leaks across independent runs.  When
+    *cancel_event* is supplied, retries and backoff waits stop promptly once
+    it is set.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_event: threading.Event | None = None) -> None:
         self._lock = threading.Lock()
         self._cache: dict[
             tuple[str, int | None, str | None],
             tuple[str, str] | None,
         ] = {}
         self._quota_exhausted = False
+        self._cancel_event = cancel_event
+
+    @property
+    def cancel_event(self) -> threading.Event | None:
+        return self._cancel_event
+
+    def is_cancelled(self) -> bool:
+        event = self._cancel_event
+        return event is not None and event.is_set()
 
     @staticmethod
     def cache_key(
@@ -316,6 +339,9 @@ def omdb_search_poster_v2(
     if context is None:
         context = OmdbSearchContext()
 
+    if context.is_cancelled():
+        raise OmdbSearchCancelled(f"OMDB lookup cancelled for {title!r}")
+
     if context.quota_exhausted:
         raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
 
@@ -326,7 +352,7 @@ def omdb_search_poster_v2(
         return cached
 
     try:
-        result = _omdb_v2_lookup(title, year, api_key, type_)
+        result = _omdb_v2_lookup(title, year, api_key, type_, context=context)
     except OmdbQuotaExceeded:
         context.mark_quota_exhausted()
         raise
@@ -340,20 +366,23 @@ def _omdb_v2_lookup(
     year: int | None,
     api_key: str,
     type_: str | None,
+    context: OmdbSearchContext | None = None,
 ) -> tuple[str, str] | None:
     """Execute the compact OMDB v2 request chain for one query."""
-    result = _omdb_v2_exact(title, year, api_key, type_)
+    result = _omdb_v2_exact(title, year, api_key, type_, context=context)
     if result is not None:
         return result
 
-    result = _omdb_v2_search_fallback(title, year, api_key, type_)
+    result = _omdb_v2_search_fallback(
+        title, year, api_key, type_, context=context,
+    )
     if result is not None:
         return result
 
     if type_ is None:
         # Final fallback — legacy s= without year/type
         logger.info("OMDB v2 final fallback for %r — s= without year/type", title)
-        results = _omdb_search(title, None, api_key)
+        results = _omdb_search(title, None, api_key, context=context)
         if results is not None:
             for r in results:
                 poster_url = _extract_poster(r)
@@ -373,9 +402,12 @@ def _omdb_v2_exact(
     year: int | None,
     api_key: str,
     type_: str | None,
+    context: OmdbSearchContext | None = None,
 ) -> tuple[str, str] | None:
     """Step 1: exact ``?t=`` query with optional type."""
-    result = _omdb_get(title, year, api_key, exact=True, type_=type_)
+    result = _omdb_get(
+        title, year, api_key, exact=True, type_=type_, context=context,
+    )
     if result is not None:
         poster_url = _extract_poster(result)
         if poster_url is not None:
@@ -393,9 +425,12 @@ def _omdb_v2_search_fallback(
     year: int | None,
     api_key: str,
     type_: str | None,
+    context: OmdbSearchContext | None = None,
 ) -> tuple[str, str] | None:
     """Steps 2–3: ``?s=`` search + ``?i=`` IMDb ID lookup."""
-    results = _omdb_get(title, year, api_key, exact=False, type_=type_)
+    results = _omdb_get(
+        title, year, api_key, exact=False, type_=type_, context=context,
+    )
     if results is None:
         return None
 
@@ -423,7 +458,7 @@ def _omdb_v2_search_fallback(
     if best is not None:
         imdb_id: object = best.get("imdbID")
         if imdb_id and isinstance(imdb_id, str) and imdb_id.startswith("tt"):
-            imdb_result = _omdb_get_by_imdb_id(imdb_id, api_key)
+            imdb_result = _omdb_get_by_imdb_id(imdb_id, api_key, context=context)
             if imdb_result is not None:
                 poster_url = _extract_poster(imdb_result)
                 if poster_url is not None:
@@ -551,18 +586,74 @@ def _is_invalid_api_key_error(err: str) -> bool:
     return "invalid api key" in low or "invalid key" in low
 
 
+_MAX_ERROR_BODY_BYTES = 4096
+_MAX_ERROR_TEXT_CHARS = 512
+
+
 def _extract_error_message(raw: bytes | str) -> str | None:
-    """Extract ``Error`` from an OMDB JSON error body, if present."""
+    """Extract ``Error`` from an OMDB JSON error body, if present.
+
+    Empty bodies return ``None``.  Non-JSON bodies (e.g. a proxy error page)
+    are decoded up to a bounded length so known markers such as
+    ``Request limit reached!`` / ``Invalid API key!`` can still be
+    recognised; arbitrary HTML simply won't match either marker.
+    """
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    text = text.strip()
+    if not text:
+        return None
     try:
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         data = json.loads(text)
     except Exception:
-        return None
+        return text[:_MAX_ERROR_TEXT_CHARS]
     if isinstance(data, dict):
         err = data.get("Error")
         if isinstance(err, str) and err:
             return err
     return None
+
+
+def _read_response_fragment(resp: object, limit: int = _MAX_ERROR_BODY_BYTES) -> bytes:
+    """Read at most *limit* bytes from a response/HTTPError body, safely."""
+    try:
+        raw = resp.read(limit)  # type: ignore[attr-defined]
+    except Exception:
+        return b""
+    if isinstance(raw, bytes):
+        return raw
+    if isinstance(raw, str):
+        return raw.encode("utf-8", errors="replace")
+    return b""
+
+
+def _raise_if_cancelled(
+    cancel_event: threading.Event | None,
+    label: str,
+) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        logger.info("OMDB %s cancelled before next attempt", label)
+        raise OmdbSearchCancelled(f"OMDB lookup cancelled for {label!r}")
+
+
+def _wait_before_retry(
+    delay: float,
+    cancel_event: threading.Event | None,
+    label: str,
+) -> None:
+    """Wait *delay* seconds unless cancelled; raise on cancellation."""
+    if cancel_event is not None:
+        _raise_if_cancelled(cancel_event, label)
+        if delay > 0 and cancel_event.wait(delay):
+            logger.info("OMDB %s cancelled during retry backoff", label)
+            raise OmdbSearchCancelled(f"OMDB lookup cancelled for {label!r}")
+        return
+    if delay > 0:
+        time.sleep(delay)
 
 
 def _raise_if_quota_error(err: str, label: str) -> None:
@@ -607,40 +698,55 @@ def _log_retry(
 def _omdb_request(
     params: dict[str, str],
     label: str,
+    context: OmdbSearchContext | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, object] | None:
     """Perform one OMDB request, translating errors to the public contract.
 
-    Transient failures (network errors/timeouts and HTTP 429/5xx) are retried
-    up to ``OMDB_MAX_ATTEMPTS`` times with a short backoff.  Quota exhaustion
+    Transient failures (network errors/timeouts, ``http.client.HTTPException``
+    such as ``BadStatusLine``, and HTTP 429/5xx) are retried up to
+    ``OMDB_MAX_ATTEMPTS`` times with a short backoff.  Quota exhaustion
     raises :class:`OmdbQuotaExceeded` immediately (no retry); invalid API
     keys, other 4xx responses, "not found" and other failures are logged and
     return ``None``.
+
+    When *context* (or *cancel_event*) carries a cancel signal, the event is
+    checked before the first attempt, between attempts and while waiting the
+    backoff — cancellation raises :class:`OmdbSearchCancelled` without any
+    further network call.  If the shared context reports the quota already
+    exhausted, no new attempt is started either.
     """
+    if cancel_event is None and context is not None:
+        cancel_event = context.cancel_event
+
     url = f"{OMDB_API_BASE}/?{urlencode(params)}"
     req = Request(url, headers={"Accept": "application/json"})
     max_attempts = max(1, OMDB_MAX_ATTEMPTS)
 
     for attempt in range(1, max_attempts + 1):
         is_last = attempt >= max_attempts
+        _raise_if_cancelled(cancel_event, label)
+        if context is not None and context.quota_exhausted:
+            raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
         try:
             resp = urlopen(req, timeout=OMDB_REQUEST_TIMEOUT)
 
             if resp.status != 200:
                 status = int(resp.status)
-                if status == 401:
-                    err = _extract_error_message(resp.read())
-                    if err is not None:
-                        _raise_if_quota_error(err, label)
-                        if _is_invalid_api_key_error(err):
-                            logger.warning(
-                                "OMDB invalid API key for %r: %s", label, err,
-                            )
-                            return None
+                raw = _read_response_fragment(resp)
+                err = _extract_error_message(raw)
+                if err is not None:
+                    _raise_if_quota_error(err, label)
+                    if _is_invalid_api_key_error(err):
+                        logger.warning(
+                            "OMDB invalid API key for %r: %s", label, err,
+                        )
+                        return None
                 if _is_transient_http_status(status) and not is_last:
                     delay = _retry_delay(attempt)
                     _log_retry(label, attempt, max_attempts, f"HTTP {status}", delay)
-                    if delay > 0:
-                        time.sleep(delay)
+                    _wait_before_retry(delay, cancel_event, label)
                     continue
                 logger.warning("OMDB %s returned %s", label, status)
                 return None
@@ -665,12 +771,10 @@ def _omdb_request(
             return body
         except OmdbQuotaExceeded:
             raise
+        except OmdbSearchCancelled:
+            raise
         except HTTPError as exc:
-            raw = b""
-            try:
-                raw = exc.read()
-            except Exception:
-                raw = b""
+            raw = _read_response_fragment(exc)
             err = _extract_error_message(raw)
             if err is not None:
                 _raise_if_quota_error(err, label)
@@ -680,18 +784,22 @@ def _omdb_request(
             if _is_transient_http_status(exc.code) and not is_last:
                 delay = _retry_delay(attempt)
                 _log_retry(label, attempt, max_attempts, f"HTTP {exc.code}", delay)
-                if delay > 0:
-                    time.sleep(delay)
+                _wait_before_retry(delay, cancel_event, label)
                 continue
             logger.warning("OMDB %s returned HTTP %s", label, exc.code)
             return None
-        except (URLError, TimeoutError, ConnectionError, OSError) as exc:
+        except (
+            URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
             if not is_last:
                 delay = _retry_delay(attempt)
                 reason = str(exc) or type(exc).__name__
                 _log_retry(label, attempt, max_attempts, reason, delay)
-                if delay > 0:
-                    time.sleep(delay)
+                _wait_before_retry(delay, cancel_event, label)
                 continue
             logger.exception(
                 "OMDB request for %r — network error (check internet / proxy / firewall)",
@@ -711,6 +819,7 @@ def _omdb_get(
     api_key: str,
     exact: bool = True,
     type_: str | None = None,
+    context: OmdbSearchContext | None = None,
 ) -> dict[str, object] | None:
     """Query OMDB by title.
 
@@ -721,7 +830,8 @@ def _omdb_get(
     or ``"episode"``.  When ``None``, no type filter is sent.
 
     Returns the parsed JSON body on success, or ``None`` on error.
-    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted.
+    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted and
+    :class:`OmdbSearchCancelled` when *context*'s cancel event is set.
     """
     params: dict[str, str] = {"apikey": api_key}
     if exact:
@@ -732,20 +842,22 @@ def _omdb_get(
         params["y"] = str(year)
     if type_ is not None:
         params["type"] = type_
-    return _omdb_request(params, title)
+    return _omdb_request(params, title, context)
 
 
 def _omdb_get_by_imdb_id(
     imdb_id: str,
     api_key: str,
+    context: OmdbSearchContext | None = None,
 ) -> dict[str, object] | None:
     """Query OMDB by IMDb ID (``?i=`` parameter).
 
     Returns the parsed JSON body on success, or ``None`` on error.
-    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted.
+    Raises :class:`OmdbQuotaExceeded` when the OMDB quota is exhausted and
+    :class:`OmdbSearchCancelled` when *context*'s cancel event is set.
     """
     params: dict[str, str] = {"apikey": api_key, "i": imdb_id}
-    return _omdb_request(params, imdb_id)
+    return _omdb_request(params, imdb_id, context)
 
 
 def _omdb_search(
@@ -753,6 +865,7 @@ def _omdb_search(
     year: int | None,
     api_key: str,
     type_: str | None = None,
+    context: OmdbSearchContext | None = None,
 ) -> list[dict[str, object]] | None:
     """Search OMDB for movies matching *title* and optional *year*.
 
@@ -761,7 +874,9 @@ def _omdb_search(
     Returns a list of result dicts (each containing at least ``Title``,
     ``Year``, ``imdbID``, ``Poster``), or ``None`` if no results.
     """
-    body = _omdb_get(title, year, api_key, exact=False, type_=type_)
+    body = _omdb_get(
+        title, year, api_key, exact=False, type_=type_, context=context,
+    )
     if body is None:
         return None
 

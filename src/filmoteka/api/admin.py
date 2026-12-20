@@ -79,6 +79,7 @@ from filmoteka.infrastructure.media_probe import MediaProbeError, probe_media
 from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
     OmdbQuotaExceeded,
+    OmdbSearchCancelled,
     OmdbSearchContext,
     clean_title_for_omdb,
     detect_search_type,
@@ -958,7 +959,12 @@ def _poster_search_candidates(film: Film, db: Session) -> list[str]:
     return candidates
 
 
-def _poster_search_info(film: Film, db: Session) -> tuple[str, str | None, int | None]:
+def _poster_search_info(
+    film: Film,
+    db: Session,
+    *,
+    candidates: list[str] | None = None,
+) -> tuple[str, str | None, int | None]:
     """Return the best title, OMDB type, and year for poster search.
 
     Priority:
@@ -968,10 +974,14 @@ def _poster_search_info(film: Film, db: Session) -> tuple[str, str | None, int |
     3. ``film.title`` cleaned via :func:`clean_title_for_omdb`
        (fallback for films imported without DeepSeek)
 
+    *candidates* may be passed when the caller has already computed
+    :func:`_poster_search_candidates` for *film*, avoiding a second ORM walk.
+
     Returns ``(title, type_, year)`` where ``type_`` is ``"movie"``,
     ``"series"``, or ``None``.
     """
-    candidates = _poster_search_candidates(film, db)
+    if candidates is None:
+        candidates = _poster_search_candidates(film, db)
     cleaned = clean_title_for_omdb(film.title)
     title = candidates[0] if candidates else cleaned.title
     type_ = detect_search_type(title, series_id=film.series_id)
@@ -988,12 +998,15 @@ def _lookup_poster_v2(
 
     The English/original ``search_title`` is tried first; on failure the
     localized ``media_alias`` and cleaned ``film.title`` are tried as
-    fallbacks.  *context* carries the job-scoped cache and quota breaker.
+    fallbacks.  *context* carries the job-scoped cache, quota breaker and
+    cancel signal.
     """
     if context is None:
         context = OmdbSearchContext()
-    search_title, search_type, search_year = _poster_search_info(film, db)
     candidates = _poster_search_candidates(film, db)
+    search_title, search_type, search_year = _poster_search_info(
+        film, db, candidates=candidates,
+    )
     if search_title and search_title not in candidates:
         candidates.insert(0, search_title)
     for candidate_title in candidates:
@@ -1006,30 +1019,12 @@ def _lookup_poster_v2(
     return None
 
 
-def _build_poster_progress_entries(
-    films: list[Film], db: Session,
-) -> list[PosterFileStatus]:
-    """Build initial ``PosterFileStatus`` list for *films* (all queued).
-
-    Each entry is pre-populated with the search info so the frontend
-    can display Clean Title / Year / Type columns immediately.
-    """
-    entries: list[PosterFileStatus] = []
-    for film in films:
-        search_title, search_type, search_year = _poster_search_info(film, db)
-        entries.append(PosterFileStatus(
-            film_id=film.id,
-            title=film.title,
-            clean_title=search_title,
-            year=search_year,
-            search_type=search_type,
-            status="queued",
-        ))
-    return entries
-
-
 # Bounded worker pool for parallel OMDB lookups in poster jobs.
 _POSTER_JOB_MAX_WORKERS = 5
+
+# How often the main loop wakes to poll the job's cancel flag while workers
+# are busy (so a cancelled job can signal its workers even mid-retry).
+_POSTER_CANCEL_POLL_SECONDS = 0.2
 
 
 @dataclass
@@ -1039,6 +1034,54 @@ class _PosterLookupSpec:
     film: Film
     search_type: str | None
     candidates: list[CleanedTitle]
+
+
+def _prepare_poster_job(
+    films: list[Film], db: Session,
+) -> tuple[list[PosterFileStatus], list[_PosterLookupSpec]]:
+    """Build initial progress entries and lookup specs in a single pass.
+
+    Each film's ORM relationships are walked once: candidates are computed
+    once and reused both for the displayed search info and the lookup spec.
+    """
+    entries: list[PosterFileStatus] = []
+    specs: list[_PosterLookupSpec] = []
+    for film in films:
+        candidates = _poster_search_candidates(film, db)
+        search_title, search_type, search_year = _poster_search_info(
+            film, db, candidates=candidates,
+        )
+        entries.append(PosterFileStatus(
+            film_id=film.id,
+            title=film.title,
+            clean_title=search_title,
+            year=search_year,
+            search_type=search_type,
+            status="queued",
+        ))
+        lookup_titles = list(candidates)
+        if search_title and search_title not in lookup_titles:
+            lookup_titles.insert(0, search_title)
+        specs.append(_PosterLookupSpec(
+            film=film,
+            search_type=search_type,
+            candidates=[
+                CleanedTitle(title, search_year) for title in lookup_titles
+            ],
+        ))
+    return entries, specs
+
+
+def _build_poster_progress_entries(
+    films: list[Film], db: Session,
+) -> list[PosterFileStatus]:
+    """Build initial ``PosterFileStatus`` list for *films* (all queued).
+
+    Each entry is pre-populated with the search info so the frontend
+    can display Clean Title / Year / Type columns immediately.
+    """
+    entries, _specs = _prepare_poster_job(films, db)
+    return entries
 
 
 def _poster_lookup_worker(
@@ -1058,16 +1101,26 @@ def _poster_lookup_worker(
     thread-safe :class:`OmdbSearchContext`.  Raises
     :class:`OmdbQuotaExceeded` when the quota is exhausted so the main thread
     stops dispatching further films.
+
+    Cancellation stops the worker from starting new candidates or retries;
+    once a lookup has returned a result the local cache download is always
+    attempted before returning, even if ``stop_event`` was set meanwhile, so
+    a caller can never persist ``poster_url`` without a cache attempt.
     """
     for cleaned in candidates:
         if stop_event.is_set():
             return None
         if context.quota_exhausted:
             raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
-        result = search_fn(cleaned, api_key, type_=search_type, context=context)
+        try:
+            result = search_fn(
+                cleaned, api_key, type_=search_type, context=context,
+            )
+        except OmdbSearchCancelled:
+            _logger.info("Poster lookup for film #%d cancelled", film_id)
+            return None
         if result is not None:
-            if not stop_event.is_set():
-                cache_fn("film", film_id, result[0])
+            cache_fn("film", film_id, result[0])
             return result
     return None
 
@@ -1089,26 +1142,14 @@ def _run_poster_job(
     poster jobs (the caller commits).
     """
     job_id = _active_poster_job_id or 0
-    context = OmdbSearchContext()
+    stop_event = threading.Event()
+    context = OmdbSearchContext(cancel_event=stop_event)
     search_fn: Callable[..., tuple[str, str] | None] = omdb_search_poster_v2
     cache_fn: Callable[[str, int, str | None], object] = cache_poster
 
     # Initialise the progress table (all queued) and precompute lookup specs
     # in the main thread — ORM relationships must not be touched by workers.
-    progress = _build_poster_progress_entries(films, db)
-    specs: list[_PosterLookupSpec] = []
-    for film in films:
-        search_title, search_type, search_year = _poster_search_info(film, db)
-        candidates = _poster_search_candidates(film, db)
-        if search_title and search_title not in candidates:
-            candidates.insert(0, search_title)
-        specs.append(_PosterLookupSpec(
-            film=film,
-            search_type=search_type,
-            candidates=[
-                CleanedTitle(title, search_year) for title in candidates
-            ],
-        ))
+    progress, specs = _prepare_poster_job(films, db)
     with _poster_lock:
         _poster_progress[job_id] = progress
 
@@ -1118,7 +1159,6 @@ def _run_poster_job(
     quota_skipped = 0
     quota_stopped = False
     cancelled = False
-    stop_event = threading.Event()
     workers = max(1, max_workers)
     next_idx = 0
     pending: dict[Future[tuple[str, str] | None], int] = {}
@@ -1164,7 +1204,21 @@ def _run_poster_job(
                 if not pending:
                     break
 
-            done, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
+            done, _ = wait(
+                pending.keys(),
+                timeout=_POSTER_CANCEL_POLL_SECONDS,
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                # Workers are busy (possibly inside retry backoff); poll the
+                # cancel flag so a cancelled job signals them promptly instead
+                # of waiting for all timeouts to elapse.
+                if should_stop(job_id, _background_session_factory):  # type: ignore[arg-type]
+                    _logger.info("Poster job %d cancelled — stopping", job_id)
+                    cancelled = True
+                    stop_event.set()
+                    break
+                continue
             quota_in_batch = False
             for fut in sorted(done, key=lambda f: pending[f]):
                 idx = pending.pop(fut)
@@ -1198,9 +1252,12 @@ def _run_poster_job(
                         updated += 1
                     with _poster_lock:
                         entry = progress[idx]
-                        entry.status = "completed"
-                        if result is not None:
-                            entry.poster_url = result[0]
+                        if result is None and stop_event.is_set():
+                            entry.status = "skipped"
+                        else:
+                            entry.status = "completed"
+                            if result is not None:
+                                entry.poster_url = result[0]
 
             if quota_in_batch or context.quota_exhausted:
                 quota_stopped = True
