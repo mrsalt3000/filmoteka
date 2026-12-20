@@ -55,6 +55,7 @@ services:
     volumes:
       - ./specs:/app/specs:ro
       - ${LIBRARY_ROOT:-./media/library}:/media/library
+      - poster_cache:/app/media/posters
     ports:
       - "8000:8000"
     healthcheck:
@@ -99,6 +100,7 @@ services:
     volumes:
       - ./specs:/app/specs:ro
       - ${LIBRARY_ROOT:-./media/library}:/media/library
+      - poster_cache:/app/media/posters
 
   caddy:
     image: caddy:2-alpine
@@ -114,3 +116,4 @@ services:
 volumes:
   pgdata:
   caddy_data:
+  poster_cache:

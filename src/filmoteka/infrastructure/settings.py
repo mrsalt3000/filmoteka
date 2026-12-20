@@ -14,6 +14,9 @@ class Settings(BaseSettings):
 
     library_spec_path: Path = Path("specs/library.yaml")
 
+    # Local poster cache (served by GET /posters/{kind}/{id})
+    posters_dir: Path = Path("media/posters")
+
     # Override roots from .env — these take precedence over library.yaml values.
     downloads_root: Path | None = None
     library_root: Path | None = None

@@ -45,6 +45,7 @@ from filmoteka.infrastructure.metadata_providers import (
     detect_search_type,
     omdb_search_poster_v2,
 )
+from filmoteka.infrastructure.poster_cache import cache_poster
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
@@ -222,6 +223,7 @@ def _bridge_to_catalog(
             if result is not None:
                 film.poster_url, film.poster_source = result
                 poster_found = True
+                cache_poster("film", film.id, film.poster_url)
                 break
 
     # --- Metadata quality: upgrade if OMDB found a poster ---

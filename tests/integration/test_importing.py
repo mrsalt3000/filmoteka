@@ -580,6 +580,38 @@ class TestPipelineBridge:
 
     @patch.object(settings, "omdb_api_key", "test_key")
     @patch("filmoteka.domain.importing.pipeline.omdb_search_poster_v2")
+    def test_bridge_omdb_success_keeps_poster_url_when_cdn_unavailable(
+        self,
+        mock_poster: object,
+        db_session: Session,
+        tmp_path: Path,
+    ) -> None:
+        """Poster download failure must not break import or poster_url saving."""
+        from filmoteka.domain.catalog.models import Film
+        from filmoteka.domain.importing.pipeline import run_import
+        from filmoteka.infrastructure.poster_cache import poster_path
+
+        mock_poster.return_value = ("http://img/poster.jpg", "omdb")  # type: ignore[attr-defined]
+
+        root = tmp_path
+        video = root / "The.Matrix.1999.1080p.mkv"
+        _make_test_video(video)
+        config = _make_config(root)
+
+        with patch(
+            "filmoteka.infrastructure.poster_cache.urlopen",
+            side_effect=OSError("CDN unreachable"),
+        ):
+            report = run_import(config, db_session)
+
+        assert report.errors == []
+        film = db_session.query(Film).one()
+        assert film.poster_url == "http://img/poster.jpg"
+        assert film.poster_source == "omdb"
+        assert poster_path("film", film.id) is None
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    @patch("filmoteka.domain.importing.pipeline.omdb_search_poster_v2")
     def test_bridge_omdb_empty_sets_needs_review(
         self,
         mock_poster: object,

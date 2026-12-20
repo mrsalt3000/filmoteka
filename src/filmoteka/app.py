@@ -14,6 +14,7 @@ from filmoteka.api.auth import router as auth_router
 from filmoteka.api.catalog import router as catalog_router
 from filmoteka.api.health import router as health_router
 from filmoteka.api.media import router as media_router
+from filmoteka.api.posters import router as posters_router
 from filmoteka.api.series import router as series_router
 from filmoteka.api.users import router as users_router
 from filmoteka.domain.access.models import User
@@ -130,6 +131,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_router)
     app.include_router(catalog_router)
     app.include_router(media_router)
+    app.include_router(posters_router)
     app.include_router(series_router)
     app.include_router(users_router)
 

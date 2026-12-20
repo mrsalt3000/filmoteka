@@ -3671,3 +3671,45 @@
   - Pre-existing падения тестов (OMDB ключ в `.env`, `filmoteka_test`, downgrade старой миграции 48634499438a)
 - Next task:
   - POSTER-006 — Локальный кэш постеров на сервере (отдача со своего API)
+
+## Task Report: POSTER-006 — 2026-12-20
+
+- Status: `done`
+- Summary: Постеры кэшируются на сервере и отдаются со своего API; фронтенд больше не зависит от доступности внешнего CDN у клиента.
+  - Новый `infrastructure/poster_cache.py`: `cache_poster(kind, entity_id, url)` — best-effort скачивание (только http/https, timeout 10 с, Content-Type только `image/jpeg|jpg|png|webp|gif`, лимит 5 МБ по заголовку и потоку, атомарная запись tmp+`os.replace`, удаление старого файла при смене расширения, ошибки только логируются и возвращают `None`); `poster_path(kind, id)` ищет файл по whitelisted `kind` (`film`/`series`) и int id. Имена:`film_<id>.<ext>` / `series_<id>.<ext>`, каталог `settings.posters_dir = Path("media/posters")` (без миграции БД).
+  - Скачивание вызывается при сохранении постера: import pipeline (`_bridge_to_catalog`), admin `_run_fill_missing` / `_run_refresh_all`, ручное изменение `poster_url` в `update_film`.
+  - Новый router `api/posters.py` подключён в `app.py` до SPA catch-all: `GET /posters/{kind}/{entity_id}` без авторизации, `FileResponse` с Content-Type и `Cache-Control: public, max-age=86400`, 404 при отсутствии файла; без path traversal.
+  - Фронтенд `index.html`: `posterAttrs(kind, id, posterUrl)` + `posterFallback(img)`; все 5 мест (карточки фильмов, карточки сериалов, continue watching, detail film, detail series) грузят `/posters/{kind}/{id}`, при ошибке — фолбэк на внешний `poster_url`, затем скрытие/плейсхолдер.
+  - `docker-compose.yml`: общий named volume `poster_cache` для api и worker.
+  - Сериалы: писателя `Series.poster_url` нет — эндпоинт готов, при отсутствии файла 404 и фолбэк на внешний URL.
+- Changed files:
+  - `src/filmoteka/infrastructure/poster_cache.py` (новый)
+  - `src/filmoteka/infrastructure/settings.py`
+  - `src/filmoteka/api/posters.py` (новый)
+  - `src/filmoteka/app.py`
+  - `src/filmoteka/domain/importing/pipeline.py`
+  - `src/filmoteka/api/admin.py`
+  - `src/filmoteka/static/index.html`
+  - `docker-compose.yml`
+  - `tests/unit/test_poster_cache.py` (новый)
+  - `tests/integration/test_posters.py` (новый)
+  - `tests/integration/conftest.py` (autouse-изоляция `posters_dir` в tmp_path)
+  - `tests/integration/test_importing.py` (+тест недоступности CDN)
+  - `agent-tasklist.md` (POSTER-006 marked [x], добавлен POSTER-008)
+  - `docs/progress.md` (this report)
+- Checks:
+  - `pytest tests/unit -q`: 217 passed, 3 errors (pre-existing `test_health`)
+  - `pytest tests/integration/test_posters.py -q`: 7 passed; `test_admin.py`: 90 passed; `test_media.py`: 43 passed; `test_importing.py`: 36 passed, 2 failed (pre-existing, реальный OMDB_API_KEY из `.env`); `test_catalog.py`: 61 passed, 11 failed (pre-existing, fts_vector)
+  - ruff по изменённым файлам: clean (полный прогон 17 pre-existing вне изменённых файлов — совпадает с HEAD)
+  - mypy src: 57 pre-existing ошибок, новых нет
+  - `docker compose config -q`: OK; живая проверка на :8015 — `/posters/film/<id>` 404/200 `image/jpeg` + Cache-Control; временные файлы и процесс убраны; dev-БД цела (users=1, films=0)
+  - `node --check` inline-скрипта `index.html`: OK
+  - Independent acceptance: ACCEPTED
+- Known issues / хвосты (заведены в POSTER-008):
+  - integration-тесты не изолированы от сети: `cache_poster` делает реальные DNS/HTTP-попытки на фиктивные URL из тестов;
+  - `Series.poster_url` никем не заполняется (эндпоинт/фолбэк готовы);
+  - `cache_poster` не блокирует приватные/loopback-адреса и следует редиректам без проверки схемы (SSRF-hardening);
+  - синхронное скачивание с таймаутом 10 с может замедлять массовый refresh при недоступном CDN;
+  - мелочи: `/posters/film/abc` → 422 (не 404); SPA catch-all на многозвенные пути `/posters/...` отвечает 200 HTML.
+- Next task:
+  - POSTER-008 — Хвосты по приёмке POSTER-006 (изоляция тестов от сети, writer постеров сериалов, SSRF-hardening)

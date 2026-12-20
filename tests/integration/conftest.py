@@ -90,6 +90,12 @@ def alembic_config(_test_database: None) -> Generator:
 # Per-test fixtures — isolated sessions with rollback
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _isolated_posters_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep poster cache writes inside a per-test temp directory."""
+    monkeypatch.setattr(settings, "posters_dir", tmp_path / "posters")
+
+
 @pytest.fixture
 def db_session(db_engine: Engine) -> Generator[Session, None, None]:
     """Provide a session rolled back after each test."""

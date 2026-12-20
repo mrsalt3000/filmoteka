@@ -79,6 +79,7 @@ from filmoteka.infrastructure.metadata_providers import (
     detect_search_type,
     omdb_search_poster_v2,
 )
+from filmoteka.infrastructure.poster_cache import cache_poster
 from filmoteka.infrastructure.settings import settings
 
 _logger = logging.getLogger(__name__)
@@ -998,6 +999,7 @@ def _run_fill_missing(db: Session | None = None) -> dict | None:
                 result = _lookup_poster_v2(film, db, api_key)
                 if result is not None:
                     film.poster_url, film.poster_source = result
+                    cache_poster("film", film.id, film.poster_url)
                     updated += 1
                 with _poster_lock:
                     progress[idx].status = "completed"
@@ -1082,6 +1084,7 @@ def _run_refresh_all(db: Session | None = None) -> dict | None:
                 result = _lookup_poster_v2(film, db, api_key)
                 if result is not None:
                     film.poster_url, film.poster_source = result
+                    cache_poster("film", film.id, film.poster_url)
                     updated += 1
                 with _poster_lock:
                     progress[idx].status = "completed"
@@ -1612,6 +1615,7 @@ def update_film(
     if body.poster_url is not None and body.poster_url != film.poster_url:
         film.poster_url = body.poster_url
         film.poster_source = "manual"
+        cache_poster("film", film.id, film.poster_url)
         changed = True
     if body.country is not None and body.country != film.country:
         film.country = body.country
