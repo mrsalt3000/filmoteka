@@ -38,6 +38,9 @@ class TestCatalogPage:
         assert "Filmoteka" in html
         assert "film-grid" in html
         assert "search" in html
+        assert 'id="search-clear"' in html
+        assert "goToPage" in html
+        assert "Page " in html
 
     def test_films_api_returns_data(
         self, client: TestClient, db_session: Session

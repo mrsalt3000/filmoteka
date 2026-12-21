@@ -42,6 +42,11 @@ nav { display: flex; align-items: center; gap: 1rem; padding: 1rem 2rem; backgro
 nav h1 { font-size: 1.25rem; white-space: nowrap; }
 nav input { flex: 1; min-width: 140px; max-width: 400px; padding: .5rem .75rem; border: 1px solid var(--surface2); border-radius: var(--radius); background: var(--surface2); color: var(--text); font-size: .9rem; }
 nav input::placeholder { color: var(--text2); }
+.search-wrap { position: relative; flex: 1; min-width: 140px; max-width: 400px; display: flex; }
+.search-wrap input { flex: 1; width: 100%; max-width: none; padding-right: 2rem; }
+.search-clear { position: absolute; right: .35rem; top: 50%; transform: translateY(-50%); background: none; border: none; color: var(--text2); cursor: pointer; font-size: .95rem; line-height: 1; padding: .25rem .4rem; border-radius: 4px; display: none; }
+.search-clear.visible { display: inline-flex; }
+.search-clear:hover { color: var(--text); background: var(--surface); }
 .nav-btn { background: none; border: 1px solid var(--text2); color: var(--text); border-radius: var(--radius); padding: .35rem .6rem; cursor: pointer; font-size: .9rem; line-height: 1; white-space: nowrap; }
 .nav-btn:hover { border-color: var(--text); }
 .nav-link { color: var(--text2); cursor: pointer; font-size: .9rem; white-space: nowrap; }
@@ -52,6 +57,11 @@ nav input::placeholder { color: var(--text2); }
 .view-tab:hover { border-color: var(--text); }
 .page { padding: 1.5rem 2rem; }
 .film-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem; }
+.pagination { display: flex; align-items: center; justify-content: center; gap: 1rem; margin-top: 1.5rem; flex-wrap: wrap; }
+.page-btn { padding: .45rem .9rem; border: 1px solid var(--surface2); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: .9rem; cursor: pointer; }
+.page-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.page-btn:disabled { opacity: .4; cursor: not-allowed; }
+.page-info { font-size: .9rem; color: var(--text2); }
 .film-card { background: var(--surface); border-radius: var(--radius); padding: 1.25rem; cursor: pointer; transition: transform .15s, background .15s; }
 .film-card:hover { transform: translateY(-2px); background: var(--surface2); }
 .film-card .poster { width: 100%; aspect-ratio: 2/3; object-fit: cover; border-radius: calc(var(--radius) - 2px); background: var(--surface2); display: block; }
@@ -238,7 +248,10 @@ body.dark .tx-badge.tx-error { background: #b71c1c; color: #ffcdd2; }
 <div id="offline-banner" style="display:none;background:#c33;color:#fff;text-align:center;padding:.5rem;font-size:.85rem">⚠️ Cannot reach server — some features unavailable</div>
 <nav id="navbar">
   <h1><a href="#list" onclick="navigate('list')">🎬 Filmoteka</a></h1>
-  <input id="search" type="text" placeholder="Search films…" oninput="onSearch(event)">
+  <div class="search-wrap">
+    <input id="search" type="text" placeholder="Search films…" oninput="onSearch(event)">
+    <button id="search-clear" class="search-clear" type="button" onclick="clearSearch()" title="Clear search" aria-label="Clear search">✕</button>
+  </div>
   <a class="nav-link" id="admin-link" href="#admin" onclick="navigate('admin')" style="display:none">Admin</a>
   <span class="nav-link" id="family-toggle" style="display:none" onclick="toggleFamilyRecs()" title="Toggle family video in recommendations"></span>
   <span class="nav-link" id="watched-toggle" style="display:none" onclick="toggleExcludeWatched()" title="Toggle exclude watched"></span>
@@ -282,6 +295,8 @@ setTheme(getTheme());
 let currentUser = null;
 let editingFilmId = null;
 let listMode = 'movies';
+let listPage = 0;
+const LIST_PAGE_SIZE = 50;
 
 function getCookie(name) {
   const prefix = name + '=';
@@ -540,16 +555,40 @@ function _tabsHtml() {
     </div>`;
 }
 
+function _paginationHtml(page, totalPages) {
+  if (totalPages <= 1) return '';
+  return `<div class="pagination">
+    <button class="page-btn" type="button" onclick="goToPage(${page - 1})" ${page <= 0 ? 'disabled' : ''}>← Previous</button>
+    <span class="page-info">Page ${page + 1} of ${totalPages}</span>
+    <button class="page-btn" type="button" onclick="goToPage(${page + 1})" ${page >= totalPages - 1 ? 'disabled' : ''}>Next →</button>
+  </div>`;
+}
+
+function goToPage(page) {
+  if (page < 0) return;
+  listPage = page;
+  render().then(() => window.scrollTo(0, 0));
+}
+
 async function renderList(el) {
-  const q = document.getElementById('search').value;
-  const params = new URLSearchParams({ limit: '50' });
+  const q = document.getElementById('search').value.trim();
+  const params = new URLSearchParams({
+    limit: String(LIST_PAGE_SIZE),
+    skip: String(listPage * LIST_PAGE_SIZE),
+  });
   if (q) params.set('q', q);
   if (listMode === 'family') params.set('include_family', 'true');
   const data = await api(`/films?${params}`);
+  const totalPages = Math.max(1, Math.ceil((data.total || 0) / LIST_PAGE_SIZE));
+  if (listPage >= totalPages) {
+    listPage = totalPages - 1;
+    return renderList(el);
+  }
+  const pagerHtml = _paginationHtml(listPage, totalPages);
 
-  // Also fetch series to show as cards (hides individual episode cards)
+  // Also fetch series to show as cards (only on the first page)
   let seriesData = { items: [] };
-  if (listMode !== 'family') {
+  if (listMode !== 'family' && listPage === 0) {
     try {
       seriesData = await api('/series?limit=100');
     } catch { /* grid without series */ }
@@ -559,7 +598,7 @@ async function renderList(el) {
     const emptyMsg = listMode === 'family'
       ? 'No family videos found.'
       : (q ? 'No films match your search.' : 'Library is empty.');
-    el.innerHTML = _tabsHtml() + `<div class="empty">${emptyMsg}</div>`;
+    el.innerHTML = _tabsHtml() + `<div class="empty">${emptyMsg}</div>` + pagerHtml;
     return;
   }
 
@@ -576,28 +615,26 @@ async function renderList(el) {
     } catch { /* show grid without watch states */ }
   }
 
-  // Fetch continue-watching section if search is empty and logged in
+  // Fetch continue-watching section if search is empty, first page and logged in
   let continueHtml = '';
-  if (!q && currentUser) {
+  if (!q && listPage === 0 && currentUser) {
     continueHtml = await _fetchContinueWatching();
   }
 
-  el.innerHTML = _tabsHtml() + continueHtml + `<div class="film-grid">${
-    // Regular film cards (no series_id)
-    films.map(f => {
-      const st = watchStates[f.id];
-      let badgeHtml = '';
-      let progressHtml = '';
-      if (st && st.has_state) {
-        if (st.finished) {
-          badgeHtml = `<div class="watch-badge watched">✓ Watched</div>`;
-        } else if (st.last_position > 0 && st.duration_secs > 0) {
-          const pct = Math.min(100, Math.round((st.last_position / st.duration_secs) * 100));
-          progressHtml = `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
-          badgeHtml = `<div class="watch-badge continue">▶ Continue</div>`;
-        }
+  const filmCardsHtml = films.map(f => {
+    const st = watchStates[f.id];
+    let badgeHtml = '';
+    let progressHtml = '';
+    if (st && st.has_state) {
+      if (st.finished) {
+        badgeHtml = `<div class="watch-badge watched">✓ Watched</div>`;
+      } else if (st.last_position > 0 && st.duration_secs > 0) {
+        const pct = Math.min(100, Math.round((st.last_position / st.duration_secs) * 100));
+        progressHtml = `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`;
+        badgeHtml = `<div class="watch-badge continue">▶ Continue</div>`;
       }
-      return `
+    }
+    return `
     <div class="film-card" onclick="navigate('film/${f.id}')">
       <div class="poster-wrap">
         ${f.poster_url
@@ -609,11 +646,11 @@ async function renderList(el) {
       <h3>${esc(f.title)}</h3>
       <div class="year">${f.year || '—'}</div>
     </div>`;
-    }).join('') +
-    // Series cards
-    seriesData.items.map(s => {
-      const epLabel = s.episode_count === 1 ? '1 ep.' : `${s.episode_count} eps.`;
-      return `
+  }).join('');
+
+  const seriesCardsHtml = seriesData.items.map(s => {
+    const epLabel = s.episode_count === 1 ? '1 ep.' : `${s.episode_count} eps.`;
+    return `
     <div class="film-card" onclick="navigate('series/${s.id}')">
       <div class="poster-wrap">
         ${s.poster_url
@@ -624,8 +661,12 @@ async function renderList(el) {
       <h3>${esc(s.title)}</h3>
       <div class="year">Series</div>
     </div>`;
-    }).join('')
-  }</div>`;
+  }).join('');
+
+  const gridContent = (filmCardsHtml + seriesCardsHtml) ||
+    '<div class="empty">No films on this page.</div>';
+  el.innerHTML = _tabsHtml() + continueHtml +
+    `<div class="film-grid">${gridContent}</div>` + pagerHtml;
 }
 
 // ── Series detail page ────────────────────────────────────────────
@@ -733,6 +774,7 @@ function renderSeriesSeason(id, seasonNum) {
 
 function switchListMode(mode) {
   listMode = mode;
+  listPage = 0;
   render();
 }
 
@@ -2407,8 +2449,26 @@ function _dismissContinue(filmId) {
 }
 
 // ── Search ──────────────────────────────────────────────────────────
+function updateSearchClear() {
+  const input = document.getElementById('search');
+  const btn = document.getElementById('search-clear');
+  if (input && btn) btn.classList.toggle('visible', input.value.length > 0);
+}
+
 function onSearch(e) {
+  updateSearchClear();
+  listPage = 0;
   if (currentRoute().view === 'list') render();
+}
+
+function clearSearch() {
+  const input = document.getElementById('search');
+  if (!input) return;
+  input.value = '';
+  updateSearchClear();
+  listPage = 0;
+  if (currentRoute().view === 'list') render();
+  input.focus();
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -2445,6 +2505,7 @@ function formatTime(secs) {
 
 // ── Init ────────────────────────────────────────────────────────────
 window.addEventListener('hashchange', render);
+updateSearchClear();
 loadUser().then(() => render());
 </script>
 </body>
