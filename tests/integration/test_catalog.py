@@ -1294,6 +1294,58 @@ class TestGetFilm:
         assert resp.status_code == 200
         assert resp.json()["needs_review"] is False
 
+    def test_detail_returns_poster_and_series_fields(
+        self, client: TestClient, db_session: Session
+    ) -> None:
+        """CATALOG-001: poster_url, country, episode fields and series survive."""
+        from filmoteka.domain.catalog.models import Series
+
+        series = Series(
+            title="My Show",
+            poster_url="https://cdn.example/series.jpg",
+            year_start=2019,
+            year_end=2022,
+        )
+        db_session.add(series)
+        db_session.flush()
+
+        film = Film(
+            title="Pilot",
+            year=2020,
+            poster_url="https://cdn.example/film.jpg",
+            country="USA",
+            series_id=series.id,
+            season_number=1,
+            episode_number=2,
+            episode_title="The Beginning",
+        )
+        db_session.add(film)
+        db_session.commit()
+
+        resp = client.get(f"/films/{film.id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["poster_url"] == "https://cdn.example/film.jpg"
+        assert body["country"] == "USA"
+        assert body["series_id"] == series.id
+        assert body["season_number"] == 1
+        assert body["episode_number"] == 2
+        assert body["episode_title"] == "The Beginning"
+        assert body["series"] == {
+            "id": series.id,
+            "title": "My Show",
+            "poster_url": "https://cdn.example/series.jpg",
+            "year_start": 2019,
+            "year_end": 2022,
+        }
+
+        # Detail and list agree on poster_url.
+        list_resp = client.get("/films")
+        assert list_resp.status_code == 200
+        items = list_resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["poster_url"] == body["poster_url"]
+
 
 # ── Series API ─────────────────────────────────────────────────────
 

@@ -4471,3 +4471,22 @@
   `autoflush=False` теоретический пропуск коллизии между фильмами одного импорта.
 - **Next task:** CATALOG-001 (постер и сериальные поля в `GET /films/{id}`),
   затем POSTER-015 (очистка существующих коллизий и перезаполнение).
+
+## Task Report: CATALOG-001 — 2026-12-23
+
+- **Что сделано:** `GET /films/{id}` теперь отдаёт `poster_url` и полный набор
+  полей схемы `FilmDetailOut`: `country`, `series_id`, `season_number`,
+  `episode_number`, `episode_title`, `series` (`SeriesOut`, связь загружается
+  через `joinedload(Film.series)`). Причина бага: `get_film` собирал
+  `FilmDetailOut` вручную и не передавал `poster_url=film.poster_url`, поэтому
+  на странице фильма рисовалась заглушка при наличии постера в списке.
+- **Changed files:** `src/filmoteka/api/catalog.py`,
+  `tests/integration/test_catalog.py`, `agent-tasklist.md`, `docs/progress.md`.
+- **Checks run:** `.venv/bin/pytest tests/integration/test_catalog.py::TestGetFilm -q`
+  → 8 passed; `.venv/bin/pytest tests/integration/test_e2e_flows.py -q` → 6 passed;
+  `.venv/bin/ruff check src/filmoteka/api/catalog.py` → clean. Независимая
+  приёмка: ACCEPT. В полном `test_catalog.py` остаются pre-existing падения
+  (11 FTS-тестов и `test_child_without_age_group_sees_all` по 422 на
+  `POST /admin/users`), к изменению отношения не имеют.
+- **Next task:** POSTER-015 (очистка существующих коллизий постеров и
+  перезаполнение строгим matcher'ом).

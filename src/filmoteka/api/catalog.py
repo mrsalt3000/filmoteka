@@ -21,6 +21,7 @@ from filmoteka.api.schemas.catalog import (
     GenreOut,
     MediaFileOut,
     PersonOut,
+    SeriesOut,
 )
 from filmoteka.domain.access.age import (
     AGE_GROUP_MAX as _AGE_GROUP_MAX,
@@ -269,6 +270,7 @@ def get_film(
         .options(
             joinedload(Film.genres),
             joinedload(Film.editions).joinedload(MovieEdition.media_files),
+            joinedload(Film.series),
         )
         .filter(Film.id == film_id)
         .one_or_none()
@@ -301,9 +303,16 @@ def get_film(
         title=film.title,
         year=film.year,
         description=film.description,
+        poster_url=film.poster_url,
         age_rating=film.age_rating,
         is_family_video=film.is_family_video,
+        country=film.country,
         needs_review=False if hide_internal else film.needs_review,
+        series_id=film.series_id,
+        season_number=film.season_number,
+        episode_number=film.episode_number,
+        episode_title=film.episode_title,
+        series=SeriesOut.model_validate(film.series) if film.series else None,
         created_at=film.created_at,
         genres=[GenreOut.model_validate(g) for g in film.genres],
         persons=persons,

@@ -2700,7 +2700,9 @@
   **Verify:** `pytest tests/unit/test_metadata_providers.py tests/integration/test_admin.py -q`
   (и смежные poster-тесты), ruff по изменённым файлам; живой прогон на мок-OMDB.
 
-- [ ] **CATALOG-001** Вернуть постер и сериальные поля в ответе `GET /films/{id}`.
+- [x] **CATALOG-001** Вернуть постер и сериальные поля в ответе `GET /films/{id}`.
+
+  **Сделано (2026-12-23):** в `get_film` добавлены `poster_url`, `country`, `series_id`, `season_number`, `episode_number`, `episode_title`, `series` (с `joinedload(Film.series)` и `SeriesOut.model_validate`); integration-тест проверяет detail и совпадение `poster_url` с `GET /films`. См. docs/progress.md.
 
   **Основание:** 2026-12-22 жалоба: «в общей картотеке картинки есть, а если
   открыть страницу фильма - картинки нет». `get_film` в `api/catalog.py` собирает
