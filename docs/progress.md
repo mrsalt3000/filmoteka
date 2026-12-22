@@ -4490,3 +4490,37 @@
   `POST /admin/users`), к изменению отношения не имеют.
 - **Next task:** POSTER-015 (очистка существующих коллизий постеров и
   перезаполнение строгим matcher'ом).
+
+## Task Report: POSTER-015 (частично) — 2026-12-23
+
+- **Что сделано:** добавлен ops-скрипт `scripts/ops/poster_collision_cleanup.py`
+  (dry-run по умолчанию, `--apply`, CSV-аудит, очистка `poster_url`/
+  `poster_source`, `needs_review=True`, удаление локальных `media/posters/
+  film_<id>.*`), обновлён `scripts/ops/README.md`, добавлены 6 unit-тестов.
+  `--apply` выполнен на БД: 76 конфликтных групп, 892 фильма очищено,
+  888 локальных файлов удалено; CSV-аудит:
+  `data/artifacts/poster_collision_cleanup_20261223_002738.csv`. Осталось
+  444 постера; 2 группы с одинаковым `canonical_title` не тронуты
+  (`05/07 Скорая помощь`, `Русалочка/03 Русалочка`).
+- **Changed files:** `scripts/ops/poster_collision_cleanup.py`,
+  `scripts/ops/README.md`, `tests/unit/test_poster_collision_cleanup.py`,
+  `agent-tasklist.md`, `docs/progress.md`, `data/artifacts/
+  poster_collision_cleanup_20261223_002738.csv` (локальный артефакт, не в git).
+- **Checks run:** `.venv/bin/python -m pytest tests/unit/test_poster_collision_cleanup.py -q`
+  → 6 passed; `python -m py_compile` → OK; `ruff check` → clean; dry-run до
+  apply → 76 групп / 892 фильма / 888 файлов; SQL после apply → 444 постера,
+  2 оставшиеся группы с одинаковым canonical_title; живой `GET /films/47`
+  после restart сервиса → `poster_url` и `country` заполнены (CATALOG-001).
+  Независимая приёмка скрипта: ACCEPT.
+- **Блокер:** новый ключ OMDB через temp-mail/OMDB форму и последующий
+  `poster_round.py` не завершились из-за нестабильной сети: HTTPS/HTTP до
+  OMDB и temp-mail то отвечает 200, то висит (0/6 в худшие окна, 9/10 в
+  лучшие); повторные попытки создания ключа (включая короткие таймауты)
+  упирались в многоминутные провалы соединения. `poster_round.py` также
+  оставил пустой лог; .env ключ не изменён. Сервис перезапущен на новом коде
+  (`ActiveEnterTimestamp 2026-12-23 00:29:24`).
+- **Осталось:** получить новый ключ OMDB, перезапустить сервис при смене
+  `.env`, выполнить `fill-missing` + `cache-local`, повторный аудит дублей
+  (ожидается 0 новых коллизий) и зафиксировать числа.
+- **Next task:** завершить POSTER-015 после восстановления сети/нового ключа;
+  отдельно — аудит неверных DeepSeek-описаний (пример `05 Зеленые моря`).
