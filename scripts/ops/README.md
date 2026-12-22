@@ -1,7 +1,9 @@
 # scripts/ops — повторяющиеся эксплуатационные процедуры
 
-Скрипты только на стандартной библиотеке Python 3.14 (без установки зависимостей).
-Запускать из корня проекта или по абсолютному пути:
+Скрипты только на стандартной библиотеке Python 3.14 (без установки зависимостей),
+кроме `poster_collision_cleanup.py`: он работает с БД и настройками проекта и
+запускается через окружение проекта (`.venv/bin/python`). Запускать из корня проекта
+или по абсолютному пути:
 
 ```bash
 python3 scripts/ops/omdb_new_key.py          # новый бесплатный ключ OMDB + .env
@@ -10,6 +12,10 @@ python3 scripts/ops/poster_job.py fill-missing
 python3 scripts/ops/poster_job.py cache-local
 python3 scripts/ops/poster_job.py wait 14
 python3 scripts/ops/poster_round.py          # ключ → restart → fill → cache → статистика
+
+# аудит и очистка старых коллизий poster_url (сначала всегда dry-run)
+.venv/bin/python scripts/ops/poster_collision_cleanup.py
+.venv/bin/python scripts/ops/poster_collision_cleanup.py --apply
 ```
 
 ## omdb_new_key.py
@@ -49,3 +55,31 @@ dev-админ `mrsalt3000` / `dev`). Адрес API: `FILMOTEKA_URL`
 Флаги: `--skip-new-key` (взять текущий ключ), `--no-restart`, `--skip-fill`,
 `--skip-cache-local`, `--env-file`, `--base-url`, `--username`, `--password`,
 `--poll-interval`, `--timeout`.
+
+## poster_collision_cleanup.py
+
+Находит существующие коллизии постеров: фильмы с непустым `poster_url`,
+сгруппированные по этому URL, где встречается больше одного различного
+`canonical_title` (нормализация из `metadata_providers`: регистр, `ё→е`,
+пунктуация, ведущий номер эпизода). Легитимные дубли с одинаковым
+нормализованным названием не трогаются.
+
+По умолчанию работает как **dry-run**: печатает число групп, затронутых фильмов
+и локальных файлов, примеры групп; БД и диск не изменяются.
+
+`--apply` для всех фильмов из конфликтных групп:
+- пишет CSV-аудит в `data/artifacts/poster_collision_cleanup_<YYYYMMDD_HHMMSS>.csv`
+  (UTF-8 с BOM, разделитель `;`; колонки `film_id`, `title`, `canonical_title`,
+  `poster_url`, `group_size`, `title_variants`);
+- в одной транзакции очищает `poster_url = NULL`, `poster_source = NULL` и
+  ставит `needs_review = True` (при ошибке — rollback);
+- только после успешного commit удаляет локальные файлы `film_<id>.*` из
+  `settings.posters_dir` (отсутствующие файлы игнорируются).
+
+**Внимание:** `--apply` необратимо очищает ссылки на постеры и локальные файлы
+для конфликтных групп. Запускать только после приёмки и выката строгого
+matcher'а POSTER-014 — иначе старые коллизии могут появиться снова. Перед
+`--apply` обязательно просмотреть dry-run.
+
+Флаги: `--apply`, `--artifacts-dir PATH` (по умолчанию `data/artifacts` в корне
+проекта), `--posters-dir PATH` (по умолчанию `settings.posters_dir`).
