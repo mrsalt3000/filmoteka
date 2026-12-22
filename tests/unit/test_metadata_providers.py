@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import json
 import logging
 import threading
 from typing import Any
@@ -180,7 +181,10 @@ class TestOmdbSearchPosterV2:
 
     def test_exact_with_type_in_url(self) -> None:
         """type=series is passed in the ?t= URL."""
-        body = b'{"Title": "T", "Poster": "http://p.jpg", "Response": "True"}'
+        body = (
+            b'{"Title": "The Mandalorian", "Poster": "http://p.jpg", '
+            b'"Response": "True"}'
+        )
         with patch(PATCH_TARGET) as mock_urlopen:
             mock_urlopen.return_value = _mock_response(200, body)
             omdb_search_poster_v2(
@@ -1151,3 +1155,289 @@ class TestOmdbSearchPoster:
         assert len(call_log) == 2
         assert "t=My+Movie" in call_log[0]
         assert "s=My+Movie" in call_log[1]
+
+
+# ---------------------------------------------------------------------------
+# POSTER-014 — strict candidate validation, family safety
+# ---------------------------------------------------------------------------
+
+
+class TestPoster014StrictValidation:
+    """Strict OMDB exact/search validation, episode numbers and family safety."""
+
+    API_KEY = "test_key_poster014"
+
+    @staticmethod
+    def _json(data: dict[str, Any]) -> bytes:
+        return json.dumps(data, ensure_ascii=False).encode()
+
+    def test_exact_foreign_title_rejected_and_search_used(self) -> None:
+        """Exact response with another Title is ignored; search match wins."""
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Title": "Чужой ужас", "Year": "2005",
+                    "Poster": "http://evil.jpg", "Response": "True",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [{
+                    "Title": "Зеленые моря", "Year": "2005",
+                    "Poster": "http://good.jpg", "imdbID": "tt111",
+                }],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+
+        assert result == ("http://good.jpg", "omdb")
+
+    def test_exact_wrong_year_rejected(self) -> None:
+        """Exact response with a different year is rejected."""
+        body = self._json({
+            "Title": "Зеленые моря", "Year": "1999",
+            "Poster": "http://wrong-year.jpg", "Response": "True",
+        })
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, body)
+            return _mock_response(200, self._json({
+                "Response": "False", "Error": "Movie not found!",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result is None
+
+    def test_exact_wrong_type_rejected(self) -> None:
+        """Exact response with a different Type is rejected."""
+        body = self._json({
+            "Title": "Зеленые моря", "Year": "2005", "Type": "series",
+            "Poster": "http://wrong-type.jpg", "Response": "True",
+        })
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, body)
+            return _mock_response(200, self._json({
+                "Response": "False", "Error": "Movie not found!",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result is None
+
+    def test_leading_episode_number_matches_and_clean_title_strips_it(self) -> None:
+        """«05 Зеленые моря» matches «Зелёные моря» (ё/е + episode prefix)."""
+        cleaned = clean_title_for_omdb("05 Зеленые моря")
+        assert cleaned.title == "Зеленые моря"
+
+        body = self._json({
+            "Title": "Зелёные моря", "Year": "2005",
+            "Poster": "http://green-sea.jpg", "Response": "True",
+        })
+        with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+            result = omdb_search_poster_v2(
+                CleanedTitle("05 Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result == ("http://green-sea.jpg", "omdb")
+
+    def test_ordinary_titles_with_numbers_not_stripped(self) -> None:
+        assert clean_title_for_omdb("12 стульев").title == "12 стульев"
+        assert clean_title_for_omdb("9 рота").title == "9 рота"
+
+    @pytest.mark.parametrize("title", ["", "   ", "05", "5", "1234", "Я", "!!"])
+    def test_unsearchable_titles_make_no_requests(self, title: str) -> None:
+        with patch(PATCH_TARGET) as mock_urlopen:
+            result = omdb_search_poster_v2(
+                CleanedTitle(title, 2005), self.API_KEY, type_="movie",
+            )
+        assert result is None
+        assert mock_urlopen.call_count == 0
+
+    def test_year_only_fuzzy_candidate_rejected(self) -> None:
+        """A search candidate matching only by year is rejected."""
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Response": "False", "Error": "Movie not found!",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [{
+                    "Title": "Совсем другое кино", "Year": "2005",
+                    "Poster": "http://evil.jpg", "imdbID": "tt999",
+                }],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result is None
+
+    def test_loose_substring_candidate_rejected(self) -> None:
+        """A partial-word candidate that old substring matching accepted."""
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Response": "False", "Error": "Movie not found!",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [{
+                    "Title": "Моря", "Year": "2005",
+                    "Poster": "http://evil.jpg", "imdbID": "tt888",
+                }],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result is None
+
+    def test_ambiguous_equal_candidates_return_none(self) -> None:
+        """Two equally good candidates are ambiguous → None."""
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Response": "False", "Error": "Movie not found!",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [
+                    {"Title": "Зеленые моря", "Year": "2005",
+                     "Poster": "http://a.jpg", "imdbID": "tt1"},
+                    {"Title": "Зеленые моря", "Year": "2005",
+                     "Poster": "http://b.jpg", "imdbID": "tt2"},
+                ],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie",
+            )
+        assert result is None
+
+    @pytest.mark.parametrize("rated,genre", [
+        ("R", "Drama"),
+        ("NC-17", "Drama"),
+        ("X", "Drama"),
+        ("TV-MA", "Drama"),
+        ("PG", "Horror, Thriller"),
+    ])
+    def test_family_safe_exact_rejects_adult_or_horror(
+        self, rated: str, genre: str,
+    ) -> None:
+        body = self._json({
+            "Title": "Зеленые моря", "Year": "2005",
+            "Rated": rated, "Genre": genre,
+            "Poster": "http://unsafe.jpg", "Response": "True",
+        })
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, body)
+            return _mock_response(200, self._json({
+                "Response": "False", "Error": "Movie not found!",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie", family_safe=True,
+            )
+        assert result is None
+
+    def test_family_safe_exact_accepts_safe_rating(self) -> None:
+        body = self._json({
+            "Title": "Зеленые моря", "Year": "2005",
+            "Rated": "PG", "Genre": "Family, Adventure",
+            "Poster": "http://safe.jpg", "Response": "True",
+        })
+        with patch(PATCH_TARGET, return_value=_mock_response(200, body)):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie", family_safe=True,
+            )
+        assert result == ("http://safe.jpg", "omdb")
+
+    def test_family_safe_search_fetches_details_and_accepts_safe(self) -> None:
+        call_log: list[str] = []
+
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            call_log.append(url)
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Response": "False", "Error": "Movie not found!",
+                }))
+            if "?i=" in url or "&i=" in url:
+                return _mock_response(200, self._json({
+                    "Title": "Зеленые моря", "Year": "2005",
+                    "Rated": "G", "Genre": "Animation, Family",
+                    "Poster": "http://safe-details.jpg", "Response": "True",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [{
+                    "Title": "Зеленые моря", "Year": "2005",
+                    "Poster": "http://candidate.jpg", "imdbID": "tt123",
+                }],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie", family_safe=True,
+            )
+
+        assert result == ("http://safe-details.jpg", "omdb")
+        assert any("i=tt123" in url for url in call_log)
+
+    def test_family_safe_search_fetches_details_and_rejects_horror(self) -> None:
+        def side_effect(req: Any, **kw: Any) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                return _mock_response(200, self._json({
+                    "Response": "False", "Error": "Movie not found!",
+                }))
+            if "?i=" in url or "&i=" in url:
+                return _mock_response(200, self._json({
+                    "Title": "Зеленые моря", "Year": "2005",
+                    "Rated": "R", "Genre": "Horror",
+                    "Poster": "http://unsafe-details.jpg", "Response": "True",
+                }))
+            return _mock_response(200, self._json({
+                "Search": [{
+                    "Title": "Зеленые моря", "Year": "2005",
+                    "Poster": "http://candidate.jpg", "imdbID": "tt123",
+                }],
+                "Response": "True",
+            }))
+
+        with patch(PATCH_TARGET, side_effect=side_effect):
+            result = omdb_search_poster_v2(
+                CleanedTitle("Зеленые моря", 2005), self.API_KEY,
+                type_="movie", family_safe=True,
+            )
+        assert result is None

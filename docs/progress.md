@@ -4436,3 +4436,38 @@
      операционные задачи после выбора таргета.
 - Next task: решения по развилкам (в первую очередь PROD-014 и выбор
   публичного сервера).
+
+## Task Report: POSTER-014 — 2026-12-23
+
+- **Что сделано:** исправлен подбор постеров OMDB после жалобы на нерелевантные
+  картинки («05 Зеленые моря» получил постер фильма ужасов; в БД 78 групп
+  одинакового `poster_url` покрывали 896 фильмов).
+  - `metadata_providers.py`: нормализация названий (регистр, пунктуация, `ё→е`,
+    пробелы, ведущий zero-padded номер эпизода `05 …` при сохранении `12 стульев`
+    и `9 рота`); пустые/числовые/слишком короткие запросы не ищутся; exact-ответ
+    OMDB валидируется по Title, году (если известен) и Type (если известен);
+    fuzzy `_pick_best_candidate` требует значимые токены + год и отклоняет
+    неоднозначные совпадения; `family_safe` отклоняет Rated R/NC-17/X/TV-MA и
+    Genre Horror (в search-ветке детали дозапрашиваются по `imdbID`);
+  - `api/admin.py` и `domain/importing/pipeline.py`: проброс `family_safe` для
+    `is_family_video`; защита от коллизий `poster_url` — один URL не назначается
+    фильмам с разными нормализованными названиями (учитываются БД и назначения
+    текущего job), при конфликте ставится `needs_review=True`.
+- **Changed files:** `src/filmoteka/infrastructure/metadata_providers.py`,
+  `src/filmoteka/api/admin.py`, `src/filmoteka/domain/importing/pipeline.py`,
+  `tests/unit/test_metadata_providers.py`, `tests/integration/test_admin.py`,
+  `agent-tasklist.md`, `docs/progress.md`.
+- **Checks run:** `.venv/bin/pytest tests/unit/test_metadata_providers.py -q` →
+  93 passed; `.venv/bin/pytest tests/integration/test_admin.py -q` → 112 passed;
+  `.venv/bin/pytest tests/unit/test_poster_cache.py -q` → 59 passed;
+  `.venv/bin/pytest tests/integration/test_posters.py -q` → 20 passed;
+  `.venv/bin/pytest tests/integration/test_importing.py -q` → 40 passed;
+  `.venv/bin/ruff check` по изменённым файлам → clean. Независимая приёмка:
+  ACCEPT.
+- **Хвосты:** в admin-job локальный кэш постера скачивается воркером до проверки
+  коллизии в главном потоке — при конфликте `poster_url` не назначается, но файл
+  `media/posters/film_<id>.*` может остаться; ручное редактирование
+  `PUT /admin/films/{id}` не проверяет коллизии; в `pipeline.py` при
+  `autoflush=False` теоретический пропуск коллизии между фильмами одного импорта.
+- **Next task:** CATALOG-001 (постер и сериальные поля в `GET /films/{id}`),
+  затем POSTER-015 (очистка существующих коллизий и перезаполнение).

@@ -68,7 +68,7 @@ class OmdbSearchContext:
     def __init__(self, cancel_event: threading.Event | None = None) -> None:
         self._lock = threading.Lock()
         self._cache: dict[
-            tuple[str, int | None, str | None],
+            tuple[str, int | None, str | None, bool],
             tuple[str, str] | None,
         ] = {}
         self._quota_exhausted = False
@@ -87,9 +87,10 @@ class OmdbSearchContext:
         title: str,
         year: int | None,
         type_: str | None,
-    ) -> tuple[str, int | None, str | None]:
+        family_safe: bool = False,
+    ) -> tuple[str, int | None, str | None, bool]:
         normalized = " ".join(title.casefold().split())
-        return (normalized, year, type_)
+        return (normalized, year, type_, family_safe)
 
     @property
     def quota_exhausted(self) -> bool:
@@ -102,7 +103,7 @@ class OmdbSearchContext:
 
     def get_cached(
         self,
-        key: tuple[str, int | None, str | None],
+        key: tuple[str, int | None, str | None, bool],
     ) -> tuple[bool, tuple[str, str] | None]:
         with self._lock:
             if key in self._cache:
@@ -111,7 +112,7 @@ class OmdbSearchContext:
 
     def set_cached(
         self,
-        key: tuple[str, int | None, str | None],
+        key: tuple[str, int | None, str | None, bool],
         value: tuple[str, str] | None,
     ) -> None:
         with self._lock:
@@ -129,6 +130,48 @@ class CleanedTitle:
 
     title: str
     year: int | None
+
+
+# Leading zero-padded episode number such as "05 Зеленые моря".  Requiring a
+# leading zero keeps ordinary titles like "12 стульев" and "9 рота" intact.
+_LEADING_EPISODE_NUMBER = re.compile(r"^0[1-9]\d?\s+(?=[^\d])")
+
+
+def normalize_title_for_match(title: str) -> str:
+    """Normalise a title for strict comparison against OMDB responses.
+
+    Casefolds, folds ``ё`` to ``е``, replaces punctuation with spaces and
+    collapses whitespace.
+    """
+    text = title.casefold().replace("ё", "е")
+    text = re.sub(r"[^\w\s]+", " ", text, flags=re.UNICODE)
+    text = text.replace("_", " ")
+    return " ".join(text.split())
+
+
+def _strip_episode_prefix(normalized: str) -> str:
+    """Drop a leading zero-padded episode number from a normalised title."""
+    match = _LEADING_EPISODE_NUMBER.match(normalized)
+    if match:
+        remainder = normalized[match.end():].strip()
+        if remainder:
+            return remainder
+    return normalized
+
+
+def canonical_title(title: str) -> str:
+    """Return the canonical form used for title matching and collisions."""
+    return _strip_episode_prefix(normalize_title_for_match(title))
+
+
+def _is_searchable_title(title: str) -> bool:
+    """Return ``False`` for empty, purely numeric or very short titles."""
+    canonical = canonical_title(title)
+    if not canonical:
+        return False
+    letters = sum(1 for ch in canonical if ch.isalpha())
+    alnum = sum(1 for ch in canonical if ch.isalnum())
+    return letters >= 2 and alnum >= 2
 
 
 # Tech markers to strip from titles before sending to OMDB.
@@ -285,6 +328,9 @@ def clean_title_for_omdb(raw: str) -> CleanedTitle:
     text = re.sub(r"^[^a-zA-Zа-яёА-ЯЁ0-9]+", "", text)
     text = re.sub(r"[^a-zA-Zа-яёА-ЯЁ0-9)]+$", "", text)
 
+    # 9. Strip a leading zero-padded episode number ("05 Зеленые моря").
+    text = _LEADING_EPISODE_NUMBER.sub("", text, count=1)
+
     return CleanedTitle(title=text.strip(), year=year)
 
 
@@ -318,18 +364,26 @@ def omdb_search_poster_v2(
     api_key: str,
     type_: str | None = None,
     context: OmdbSearchContext | None = None,
+    family_safe: bool = False,
 ) -> tuple[str, str] | None:
     """Search OMDB for a poster using a compact type-aware strategy.
 
-    1. Exact title match: ``?t=<title>&y=<year>&type=<type>``
+    1. Exact title match: ``?t=<title>&y=<year>&type=<type>``, strictly
+       validated by normalised title, year (when known) and type (when known
+       and present in the response).
     2. Fuzzy search: ``?s=<title>&y=<year>&type=<type>``, followed by
        ``?i=<imdbID>`` when the best candidate has no poster.
     3. Only when ``type_`` is ``None``: fallback ``?s=<title>`` without
        year/type.  A concrete type gets just exact → search.
 
+    Empty, purely numeric or very short titles are never queried.  When
+    *family_safe* is true, candidates rated R/NC-17/X/TV-MA or tagged Horror
+    are rejected; in the search branch full details are fetched by IMDb ID
+    before accepting a poster.
+
     When *context* is supplied, results (including misses) are cached by
-    normalised ``(title, year, type)`` and an exhausted OMDB quota raises
-    :class:`OmdbQuotaExceeded` for the rest of the job.
+    normalised ``(title, year, type, family_safe)`` and an exhausted OMDB
+    quota raises :class:`OmdbQuotaExceeded` for the rest of the job.
 
     Returns ``(poster_url, "omdb")`` on success, or ``None``.
     """
@@ -339,20 +393,27 @@ def omdb_search_poster_v2(
     if context is None:
         context = OmdbSearchContext()
 
+    if not _is_searchable_title(title):
+        logger.info("OMDB lookup skipped for unsearchable title %r", title)
+        return None
+
     if context.is_cancelled():
         raise OmdbSearchCancelled(f"OMDB lookup cancelled for {title!r}")
 
     if context.quota_exhausted:
         raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
 
-    cache_key = context.cache_key(title, year, type_)
+    cache_key = context.cache_key(title, year, type_, family_safe)
     hit, cached = context.get_cached(cache_key)
     if hit:
         logger.debug("OMDB cache hit for %r (year=%s, type=%s)", title, year, type_)
         return cached
 
     try:
-        result = _omdb_v2_lookup(title, year, api_key, type_, context=context)
+        result = _omdb_v2_lookup(
+            title, year, api_key, type_, context=context,
+            family_safe=family_safe,
+        )
     except OmdbQuotaExceeded:
         context.mark_quota_exhausted()
         raise
@@ -367,14 +428,18 @@ def _omdb_v2_lookup(
     api_key: str,
     type_: str | None,
     context: OmdbSearchContext | None = None,
+    family_safe: bool = False,
 ) -> tuple[str, str] | None:
     """Execute the compact OMDB v2 request chain for one query."""
-    result = _omdb_v2_exact(title, year, api_key, type_, context=context)
+    result = _omdb_v2_exact(
+        title, year, api_key, type_, context=context, family_safe=family_safe,
+    )
     if result is not None:
         return result
 
     result = _omdb_v2_search_fallback(
         title, year, api_key, type_, context=context,
+        family_safe=family_safe,
     )
     if result is not None:
         return result
@@ -384,12 +449,16 @@ def _omdb_v2_lookup(
         logger.info("OMDB v2 final fallback for %r — s= without year/type", title)
         results = _omdb_search(title, None, api_key, context=context)
         if results is not None:
-            for r in results:
-                poster_url = _extract_poster(r)
+            best = _pick_best_candidate(results, title, year)
+            if best is not None:
+                poster_url = _poster_for_candidate(
+                    best, api_key, context=context,
+                    title=title, year=year, family_safe=family_safe,
+                )
                 if poster_url is not None:
                     logger.info(
                         "OMDB poster found for %r (final fallback, match %s): %s",
-                        title, r.get("Title", "?"), poster_url,
+                        title, best.get("Title", "?"), poster_url,
                     )
                     return (poster_url, "omdb")
 
@@ -403,20 +472,37 @@ def _omdb_v2_exact(
     api_key: str,
     type_: str | None,
     context: OmdbSearchContext | None = None,
+    family_safe: bool = False,
 ) -> tuple[str, str] | None:
-    """Step 1: exact ``?t=`` query with optional type."""
+    """Step 1: exact ``?t=`` query with strict response validation."""
     result = _omdb_get(
         title, year, api_key, exact=True, type_=type_, context=context,
     )
-    if result is not None:
-        poster_url = _extract_poster(result)
-        if poster_url is not None:
-            type_tag = f" type={type_}" if type_ else ""
-            logger.info(
-                "OMDB poster found for %r (exact%s): %s",
-                title, type_tag, poster_url,
-            )
-            return (poster_url, "omdb")
+    if result is None:
+        return None
+
+    if not _exact_response_matches(result, title, year, type_):
+        logger.info(
+            "OMDB exact response rejected for %r: got Title=%r Year=%r Type=%r",
+            title, result.get("Title"), result.get("Year"), result.get("Type"),
+        )
+        return None
+
+    if family_safe and not _is_family_safe_result(result):
+        logger.info(
+            "OMDB exact poster rejected for family-safe %r (Rated=%r Genre=%r)",
+            title, result.get("Rated"), result.get("Genre"),
+        )
+        return None
+
+    poster_url = _extract_poster(result)
+    if poster_url is not None:
+        type_tag = f" type={type_}" if type_ else ""
+        logger.info(
+            "OMDB poster found for %r (exact%s): %s",
+            title, type_tag, poster_url,
+        )
+        return (poster_url, "omdb")
     return None
 
 
@@ -426,6 +512,7 @@ def _omdb_v2_search_fallback(
     api_key: str,
     type_: str | None,
     context: OmdbSearchContext | None = None,
+    family_safe: bool = False,
 ) -> tuple[str, str] | None:
     """Steps 2–3: ``?s=`` search + ``?i=`` IMDb ID lookup."""
     results = _omdb_get(
@@ -442,33 +529,100 @@ def _omdb_v2_search_fallback(
     if not candidates:
         return None
 
-    # Step 2: find best candidate, check poster
     best = _pick_best_candidate(candidates, title, year)
-    if best is not None:
-        poster_url = _extract_poster(best)
+    if best is None:
+        return None
+
+    if family_safe:
+        details = _family_safe_details(best, api_key, context, title, year)
+        if details is None:
+            logger.info(
+                "OMDB family-safe candidate rejected for %r (match %s)",
+                title, best.get("Title", "?"),
+            )
+            return None
+        poster_url = _extract_poster(details) or _extract_poster(best)
         if poster_url is not None:
             type_tag = f" type={type_}" if type_ else ""
             logger.info(
-                "OMDB poster found for %r (search%s, match %s): %s",
+                "OMDB poster found for %r (search%s, family-safe match %s): %s",
                 title, type_tag, best.get("Title", "?"), poster_url,
             )
             return (poster_url, "omdb")
+        return None
+
+    # Step 2: best candidate already has a poster
+    poster_url = _extract_poster(best)
+    if poster_url is not None:
+        type_tag = f" type={type_}" if type_ else ""
+        logger.info(
+            "OMDB poster found for %r (search%s, match %s): %s",
+            title, type_tag, best.get("Title", "?"), poster_url,
+        )
+        return (poster_url, "omdb")
 
     # Step 3: IMDb ID lookup from best candidate
-    if best is not None:
-        imdb_id: object = best.get("imdbID")
-        if imdb_id and isinstance(imdb_id, str) and imdb_id.startswith("tt"):
-            imdb_result = _omdb_get_by_imdb_id(imdb_id, api_key, context=context)
-            if imdb_result is not None:
-                poster_url = _extract_poster(imdb_result)
-                if poster_url is not None:
-                    logger.info(
-                        "OMDB poster found for %r (imdb=%s): %s",
-                        title, imdb_id, poster_url,
-                    )
-                    return (poster_url, "omdb")
+    imdb_id: object = best.get("imdbID")
+    if imdb_id and isinstance(imdb_id, str) and imdb_id.startswith("tt"):
+        imdb_result = _omdb_get_by_imdb_id(imdb_id, api_key, context=context)
+        if imdb_result is not None:
+            poster_url = _extract_poster(imdb_result)
+            if poster_url is not None:
+                logger.info(
+                    "OMDB poster found for %r (imdb=%s): %s",
+                    title, imdb_id, poster_url,
+                )
+                return (poster_url, "omdb")
 
     return None
+
+
+def _poster_for_candidate(
+    best: dict[str, object],
+    api_key: str,
+    *,
+    context: OmdbSearchContext | None,
+    title: str,
+    year: int | None,
+    family_safe: bool,
+) -> str | None:
+    """Return a validated poster URL for a search candidate."""
+    if family_safe:
+        details = _family_safe_details(best, api_key, context, title, year)
+        if details is None:
+            return None
+        return _extract_poster(details) or _extract_poster(best)
+    return _extract_poster(best)
+
+
+def _family_safe_details(
+    candidate: dict[str, object],
+    api_key: str,
+    context: OmdbSearchContext | None,
+    title: str,
+    year: int | None,
+) -> dict[str, object] | None:
+    """Fetch full details for *candidate* and verify family safety."""
+    imdb_id: object = candidate.get("imdbID")
+    if not isinstance(imdb_id, str) or not imdb_id.startswith("tt"):
+        return None
+    details = _omdb_get_by_imdb_id(imdb_id, api_key, context=context)
+    if details is None:
+        return None
+    if not _is_family_safe_result(details):
+        return None
+    details_title: object = details.get("Title")
+    if (
+        isinstance(details_title, str)
+        and details_title
+        and _title_match_score(
+            canonical_title(title), canonical_title(details_title),
+        ) is None
+    ):
+        return None
+    if year is not None and _year_matches(details.get("Year"), year) is False:
+        return None
+    return details
 
 
 def _pick_best_candidate(
@@ -476,46 +630,110 @@ def _pick_best_candidate(
     title: str,
     year: int | None,
 ) -> dict[str, object] | None:
-    """Pick the best matching candidate from ``?s=`` search results.
+    """Pick the single best matching candidate from ``?s=`` search results.
 
-    Prefers candidates whose title is a case-insensitive substring match
-    and whose year (if given) matches the request *year*.
+    Requires a meaningful normalised-title match, enforces the year when the
+    request year is known and rejects ambiguous ties (several equally good
+    candidates).
     """
-    if not candidates:
+    if not candidates or not _is_searchable_title(title):
         return None
 
-    # Score each candidate
+    query_canonical = canonical_title(title)
     scored: list[tuple[int, dict[str, object]]] = []
-    title_lower = title.lower()
 
-    for c in candidates:
-        c_title: object = c.get("Title", "")
-        c_title_str = str(c_title) if c_title else ""
-        score = 0
+    for candidate in candidates:
+        if year is not None and _year_matches(candidate.get("Year"), year) is not True:
+            continue
+        c_title: object = candidate.get("Title", "")
+        if not isinstance(c_title, str):
+            continue
+        score = _title_match_score(query_canonical, canonical_title(c_title))
+        if score is None:
+            continue
+        scored.append((score, candidate))
 
-        # Substring match (strong signal)
-        if c_title_str.lower() == title_lower:
-            score += 3
-        elif title_lower in c_title_str.lower() or c_title_str.lower() in title_lower:
-            score += 2
+    if not scored:
+        return None
 
-        # Year match
-        if year is not None:
-            c_year_str = str(c.get("Year", "") or "")
-            # OMDB Year may be "1999" or "1999–2000" (range for series)
-            c_year = c_year_str[:4] if c_year_str else ""
-            if c_year.isdigit() and int(c_year) == year:
-                score += 1
+    max_score = max(score for score, _ in scored)
+    best = [candidate for score, candidate in scored if score == max_score]
+    if len(best) != 1:
+        return None
+    return best[0]
 
-        scored.append((score, c))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    best = scored[0][1]
+def _extract_years(value: object) -> list[int]:
+    """Extract 4-digit years from an OMDB ``Year`` value."""
+    return [int(y) for y in re.findall(r"(?:19|20)\d{2}", str(value or ""))]
 
-    # Only return if at least a substring match
-    if scored[0][0] >= 1:
-        return best
-    return None
+
+def _year_matches(value: object, requested: int) -> bool | None:
+    """Compare an OMDB year/range with *requested*.
+
+    Returns ``None`` when the response carries no parseable year.
+    """
+    years = _extract_years(value)
+    if not years:
+        return None
+    if len(years) >= 2 and years[0] <= requested <= years[-1]:
+        return True
+    return requested in years
+
+
+def _exact_response_matches(
+    result: dict[str, object],
+    title: str,
+    year: int | None,
+    type_: str | None,
+) -> bool:
+    """Strictly validate an exact OMDB response against the query."""
+    response_title: object = result.get("Title")
+    if not isinstance(response_title, str) or not response_title:
+        return False
+    if canonical_title(title) != canonical_title(response_title):
+        return False
+    if year is not None and _year_matches(result.get("Year"), year) is False:
+        return False
+    if type_:
+        response_type = str(result.get("Type", "") or "").strip().casefold()
+        if response_type and response_type != type_.casefold():
+            return False
+    return True
+
+
+_FAMILY_BLOCKED_RATINGS = frozenset({"R", "NC-17", "X", "TV-MA"})
+
+
+def _is_family_safe_result(result: dict[str, object]) -> bool:
+    """Return ``False`` for adult ratings or Horror genre."""
+    rated = str(result.get("Rated", "") or "").strip().upper()
+    if rated in _FAMILY_BLOCKED_RATINGS:
+        return False
+    genre = str(result.get("Genre", "") or "").casefold()
+    return "horror" not in genre and "ужас" not in genre
+
+
+def _title_match_score(query_canonical: str, candidate_canonical: str) -> int | None:
+    """Score a normalised title match, or ``None`` when it is too loose."""
+    if not query_canonical or not candidate_canonical:
+        return None
+    if query_canonical == candidate_canonical:
+        return 100
+    query_tokens = set(query_canonical.split())
+    candidate_tokens = set(candidate_canonical.split())
+    common = query_tokens & candidate_tokens
+    significant = [
+        token for token in common
+        if len(token) >= 2 and any(ch.isalpha() for ch in token)
+    ]
+    if not significant:
+        return None
+    union = query_tokens | candidate_tokens
+    jaccard = len(common) / len(union)
+    if jaccard < 0.6:
+        return None
+    return int(jaccard * 90) + min(len(significant), 3)
 
 
 # ---------------------------------------------------------------------------

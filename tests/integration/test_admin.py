@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Generator
 from pathlib import Path
@@ -620,7 +621,13 @@ class TestAdminPosters:
         id_a, id_b = film_a.id, film_b.id
 
         with patch("filmoteka.api.admin.omdb_search_poster_v2") as mock_search:
-            mock_search.return_value = ("http://new/poster.jpg", "omdb")
+            def fake_lookup(
+                cleaned: object, *_a: object, **_kw: object,
+            ) -> tuple[str, str]:
+                title = str(getattr(cleaned, "title", "x")).replace(" ", "_")
+                return (f"http://new/{title}.jpg", "omdb")
+
+            mock_search.side_effect = fake_lookup
             from filmoteka.api.admin import _run_refresh_all
             result = _run_refresh_all(db=db_session)
 
@@ -632,8 +639,8 @@ class TestAdminPosters:
         a = db_session.query(Film).filter(Film.id == id_a).first()
         b = db_session.query(Film).filter(Film.id == id_b).first()
         assert a is not None and b is not None
-        assert a.poster_url == "http://new/poster.jpg"
-        assert b.poster_url == "http://new/poster.jpg"
+        assert a.poster_url == "http://new/Film_A.jpg"
+        assert b.poster_url == "http://new/Film_B.jpg"
 
 
 class TestAdminPosterSearchTitle:
@@ -1394,6 +1401,184 @@ class TestAdminPosterParallel:
         assert result["total"] == 3
         assert mock_candidates.call_count == 3
         assert mock_info.call_count == 3
+
+
+class TestPoster014AdminSafety:
+    """POSTER-014 — poster URL collisions and family-safe guards."""
+
+    @staticmethod
+    def _omdb_response(body: bytes) -> MagicMock:
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = body
+        return response
+
+    @staticmethod
+    def _add_film(
+        db_session: Session,
+        title: str,
+        year: int,
+        *,
+        is_family_video: bool = False,
+    ) -> Film:
+        film = Film(
+            title=title,
+            year=year,
+            is_family_video=is_family_video,
+        )
+        db_session.add(film)
+        db_session.commit()
+        db_session.refresh(film)
+        return film
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_colliding_poster_url_not_assigned_to_other_title(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        first = self._add_film(db_session, "Зеленые моря", 2005)
+        second = self._add_film(db_session, "Другой фильм", 2005)
+
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2",
+            return_value=("http://cdn/shared.jpg", "omdb"),
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=1)
+
+        assert result is not None
+        assert result["updated"] == 1
+        db_session.refresh(first)
+        db_session.refresh(second)
+        posters = [first, second]
+        assigned = [f for f in posters if f.poster_url is not None]
+        conflicted = [f for f in posters if f.poster_url is None]
+        assert len(assigned) == 1
+        assert assigned[0].poster_url == "http://cdn/shared.jpg"
+        assert len(conflicted) == 1
+        assert conflicted[0].poster_source is None
+        assert conflicted[0].needs_review is True
+
+        from filmoteka.api import admin as admin_module
+
+        job_id = admin_module._active_poster_job_id or 0
+        entries = list(admin_module._poster_progress.get(job_id, []))
+        assert sum(1 for e in entries if e.poster_url) == 1
+        assert all(
+            e.poster_url is None or e.poster_url == "http://cdn/shared.jpg"
+            for e in entries
+        )
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_same_normalized_title_may_share_poster_url(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        first = self._add_film(db_session, "Зелёные моря", 2005)
+        second = self._add_film(db_session, "Зеленые моря", 2005)
+
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2",
+            return_value=("http://cdn/shared.jpg", "omdb"),
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=1)
+
+        assert result is not None
+        assert result["updated"] == 2
+        db_session.refresh(first)
+        db_session.refresh(second)
+        assert first.poster_url == "http://cdn/shared.jpg"
+        assert second.poster_url == "http://cdn/shared.jpg"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_family_video_rejects_r_rated_poster(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        film = self._add_film(
+            db_session, "Green Sea", 2005, is_family_video=True,
+        )
+
+        def fake_urlopen(req: object, **_kw: object) -> MagicMock:
+            url = str(getattr(req, "full_url", ""))
+            if "?t=" in url or "&t=" in url:
+                body = json.dumps({
+                    "Title": "Green Sea",
+                    "Year": "2005",
+                    "Rated": "R",
+                    "Genre": "Horror",
+                    "Poster": "http://cdn/unsafe.jpg",
+                    "Response": "True",
+                }).encode()
+                return self._omdb_response(body)
+            return self._omdb_response(json.dumps({
+                "Response": "False",
+                "Error": "Movie not found!",
+            }).encode())
+
+        with patch(
+            "filmoteka.infrastructure.metadata_providers.urlopen",
+            side_effect=fake_urlopen,
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=1)
+
+        assert result is not None
+        assert result["updated"] == 0
+        db_session.refresh(film)
+        assert film.poster_url is None
+        assert film.poster_source is None
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_family_video_accepts_safe_poster(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        film = self._add_film(
+            db_session, "Green Sea", 2005, is_family_video=True,
+        )
+        body = json.dumps({
+            "Title": "Green Sea",
+            "Year": "2005",
+            "Rated": "PG",
+            "Genre": "Family, Adventure",
+            "Poster": "http://cdn/safe.jpg",
+            "Response": "True",
+        }).encode()
+
+        with patch(
+            "filmoteka.infrastructure.metadata_providers.urlopen",
+            return_value=self._omdb_response(body),
+        ), patch("filmoteka.api.admin.cache_poster", return_value=None):
+            result = _run_fill_missing(db=db_session, max_workers=1)
+
+        assert result is not None
+        assert result["updated"] == 1
+        db_session.refresh(film)
+        assert film.poster_url == "http://cdn/safe.jpg"
+
+    @patch.object(settings, "omdb_api_key", "test_key")
+    def test_family_video_lookup_passes_family_safe_flag(
+        self, db_session: Session,
+    ) -> None:
+        from filmoteka.api.admin import _run_fill_missing
+
+        self._add_film(db_session, "Green Sea", 2005, is_family_video=True)
+        with patch(
+            "filmoteka.api.admin.omdb_search_poster_v2",
+            return_value=None,
+        ) as mock_search, patch(
+            "filmoteka.api.admin.cache_poster", return_value=None,
+        ):
+            _run_fill_missing(db=db_session, max_workers=1)
+
+        assert mock_search.call_count >= 1
+        assert all(
+            call.kwargs.get("family_safe") is True
+            for call in mock_search.call_args_list
+        )
 
 
 class TestAdminFilmEdit:

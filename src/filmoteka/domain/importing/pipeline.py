@@ -45,6 +45,7 @@ from filmoteka.infrastructure.metadata_providers import (
     CleanedTitle,
     OmdbQuotaExceeded,
     OmdbSearchContext,
+    canonical_title,
     detect_search_type,
     omdb_search_poster_v2,
 )
@@ -281,13 +282,29 @@ def _bridge_to_catalog(
             try:
                 for poster_title in poster_titles:
                     cleaned = CleanedTitle(poster_title, parsed.year)
-                    result = omdb_search_poster_v2(
-                        cleaned,
-                        settings.omdb_api_key,
-                        type_=content_type,
-                        context=context,
-                    )
+                    if film.is_family_video:
+                        result = omdb_search_poster_v2(
+                            cleaned,
+                            settings.omdb_api_key,
+                            type_=content_type,
+                            context=context,
+                            family_safe=True,
+                        )
+                    else:
+                        result = omdb_search_poster_v2(
+                            cleaned,
+                            settings.omdb_api_key,
+                            type_=content_type,
+                            context=context,
+                        )
                     if result is not None:
+                        if _poster_url_conflicts(db, film, result[0]):
+                            film.needs_review = True
+                            _logger.warning(
+                                "Poster URL collision for film %r — not assigned: %s",
+                                film.title, result[0],
+                            )
+                            break
                         film.poster_url, film.poster_source = result
                         poster_found = True
                         report.posters_found += 1
@@ -381,6 +398,16 @@ def _bridge_to_catalog(
     # Update FTS vector for the film
     _update_fts_vector(film, db)
     return True
+
+
+def _poster_url_conflicts(db: Session, film: Film, poster_url: str) -> bool:
+    """Return ``True`` if *poster_url* belongs to a differently-named film."""
+    target = canonical_title(film.title)
+    others = db.query(Film).filter(Film.poster_url == poster_url).all()
+    return any(
+        other.id != film.id and canonical_title(other.title) != target
+        for other in others
+    )
 
 
 def _find_film(db: Session, title: str, year: int | None) -> Film | None:

@@ -83,6 +83,7 @@ from filmoteka.infrastructure.metadata_providers import (
     OmdbQuotaExceeded,
     OmdbSearchCancelled,
     OmdbSearchContext,
+    canonical_title,
     clean_title_for_omdb,
     detect_search_type,
     omdb_search_poster_v2,
@@ -1190,9 +1191,15 @@ def _lookup_poster_v2(
         candidates.insert(0, search_title)
     for candidate_title in candidates:
         cleaned = CleanedTitle(candidate_title, search_year)
-        result = omdb_search_poster_v2(
-            cleaned, api_key, type_=search_type, context=context,
-        )
+        if film.is_family_video:
+            result = omdb_search_poster_v2(
+                cleaned, api_key, type_=search_type, context=context,
+                family_safe=True,
+            )
+        else:
+            result = omdb_search_poster_v2(
+                cleaned, api_key, type_=search_type, context=context,
+            )
         if result is not None:
             return result
     return None
@@ -1213,6 +1220,7 @@ class _PosterLookupSpec:
     film: Film
     search_type: str | None
     candidates: list[CleanedTitle]
+    family_safe: bool = False
 
 
 def _prepare_poster_job(
@@ -1247,6 +1255,7 @@ def _prepare_poster_job(
             candidates=[
                 CleanedTitle(title, search_year) for title in lookup_titles
             ],
+            family_safe=bool(film.is_family_video),
         ))
     return entries, specs
 
@@ -1272,6 +1281,7 @@ def _poster_lookup_worker(
     search_fn: Callable[..., tuple[str, str] | None],
     cache_fn: Callable[[str, int, str | None], object],
     stop_event: threading.Event,
+    family_safe: bool = False,
 ) -> tuple[str, str] | None:
     """Run OMDB lookup (and poster cache download) for one film in a worker.
 
@@ -1292,9 +1302,15 @@ def _poster_lookup_worker(
         if context.quota_exhausted:
             raise OmdbQuotaExceeded("OMDB quota already exhausted for this job")
         try:
-            result = search_fn(
-                cleaned, api_key, type_=search_type, context=context,
-            )
+            if family_safe:
+                result = search_fn(
+                    cleaned, api_key, type_=search_type, context=context,
+                    family_safe=True,
+                )
+            else:
+                result = search_fn(
+                    cleaned, api_key, type_=search_type, context=context,
+                )
         except OmdbSearchCancelled:
             _logger.info("Poster lookup for film #%d cancelled", film_id)
             return None
@@ -1302,6 +1318,23 @@ def _poster_lookup_worker(
             cache_fn("film", film_id, result[0])
             return result
     return None
+
+
+def _poster_url_conflicts(
+    db: Session,
+    film: Film,
+    poster_url: str,
+    assigned_posters: dict[str, set[str]],
+) -> bool:
+    """Return ``True`` if *poster_url* belongs to a differently-named film."""
+    target = canonical_title(film.title)
+    if any(title != target for title in assigned_posters.get(poster_url, ())):
+        return True
+    others = db.query(Film).filter(Film.poster_url == poster_url).all()
+    return any(
+        other.id != film.id and canonical_title(other.title) != target
+        for other in others
+    )
 
 
 def _run_poster_job(
@@ -1341,6 +1374,7 @@ def _run_poster_job(
     workers = max(1, max_workers)
     next_idx = 0
     pending: dict[Future[tuple[str, str] | None], int] = {}
+    assigned_posters: dict[str, set[str]] = {}
 
     executor = ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="poster-lookup",
@@ -1377,6 +1411,7 @@ def _run_poster_job(
                             search_fn,
                             cache_fn,
                             stop_event,
+                            family_safe=spec.family_safe,
                         )
                         pending[fut] = next_idx
                         next_idx += 1
@@ -1426,17 +1461,35 @@ def _run_poster_job(
                         entry.status = "error"
                         entry.error = str(exc)
                 else:
+                    assigned = False
+                    conflict = False
                     if result is not None:
-                        spec.film.poster_url, spec.film.poster_source = result
-                        updated += 1
+                        conflict = _poster_url_conflicts(
+                            db, spec.film, result[0], assigned_posters,
+                        )
+                        if conflict:
+                            spec.film.needs_review = True
+                            _logger.warning(
+                                "Poster URL collision for film #%d %r — not assigned: %s",
+                                spec.film.id, spec.film.title, result[0],
+                            )
+                        else:
+                            spec.film.poster_url, spec.film.poster_source = result
+                            assigned_posters.setdefault(result[0], set()).add(
+                                canonical_title(spec.film.title),
+                            )
+                            updated += 1
+                            assigned = True
                     with _poster_lock:
                         entry = progress[idx]
                         if result is None and stop_event.is_set():
                             entry.status = "skipped"
                         else:
                             entry.status = "completed"
-                            if result is not None:
+                            if result is not None and assigned:
                                 entry.poster_url = result[0]
+                            elif conflict:
+                                entry.error = "Poster URL collision — not assigned"
 
             if quota_in_batch or context.quota_exhausted:
                 quota_stopped = True
